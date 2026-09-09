@@ -1998,3 +1998,111 @@ class TestChatCompletionsLegacyMode:
         
         assert failover_enabled is False
         print("✅ Legacy mode correctly skips failover loop")
+
+
+class TestStreamingErrorHandling:
+    """
+    Tests for graceful streaming error handling in routes_openai.
+
+    Verifies that errors raised mid-stream (or before the first chunk) do NOT
+    propagate out of the StreamingResponse generator. Starlette sends the HTTP
+    response headers before producing the first body chunk, so re-raising an
+    exception here would crash the server with:
+
+        RuntimeError: Caught handled exception, but response already started.
+
+    Instead the stream must end gracefully after sending [DONE] so the client
+    does not hang waiting for data.
+    """
+
+    @patch('kiro.routes_openai.KiroHttpClient')
+    def test_streaming_error_after_chunks_ends_gracefully(
+        self,
+        mock_kiro_http_client_class,
+        test_client,
+        valid_proxy_api_key
+    ):
+        """
+        What it does: Verifies a mid-stream error ends the SSE stream without crashing.
+        Purpose: Prevent "response already started" RuntimeError (server crash).
+        """
+        print("\n--- Test: Mid-stream error ends gracefully ---")
+
+        async def mock_stream_with_retry(*args, **kwargs):
+            yield 'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}\n\n'
+            raise RuntimeError("Simulated mid-stream failure")
+
+        mock_client_instance = MagicMock()
+        mock_client_instance.client = MagicMock()
+        mock_client_instance.close = AsyncMock()
+        mock_client_instance.request_with_retry = AsyncMock(
+            return_value=Mock(status_code=200)
+        )
+        mock_kiro_http_client_class.return_value = mock_client_instance
+
+        print("Action: POST with stream=true (mid-stream error)...")
+        with patch('kiro.routes_openai.stream_with_first_token_retry', mock_stream_with_retry):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-sonnet-4-5",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": True
+                }
+            )
+
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 200
+
+        body = response.text
+        print("Checking: partial chunk was delivered...")
+        assert "Hello" in body
+        print("Checking: stream terminated with [DONE]...")
+        assert "[DONE]" in body
+        print("✅ Mid-stream error ended stream gracefully (no crash)")
+
+    @patch('kiro.routes_openai.KiroHttpClient')
+    def test_streaming_error_before_first_chunk_ends_gracefully(
+        self,
+        mock_kiro_http_client_class,
+        test_client,
+        valid_proxy_api_key
+    ):
+        """
+        What it does: Verifies an error before any chunk is produced also ends gracefully.
+        Purpose: Prevent "response already started" RuntimeError on first-token timeout.
+        """
+        print("\n--- Test: Pre-first-chunk error ends gracefully ---")
+
+        async def mock_stream_with_retry(*args, **kwargs):
+            raise RuntimeError("Model did not respond")
+            yield  # pragma: no cover - never reached
+
+        mock_client_instance = MagicMock()
+        mock_client_instance.client = MagicMock()
+        mock_client_instance.close = AsyncMock()
+        mock_client_instance.request_with_retry = AsyncMock(
+            return_value=Mock(status_code=200)
+        )
+        mock_kiro_http_client_class.return_value = mock_client_instance
+
+        print("Action: POST with stream=true (error before first chunk)...")
+        with patch('kiro.routes_openai.stream_with_first_token_retry', mock_stream_with_retry):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-sonnet-4-5",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": True
+                }
+            )
+
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 200
+
+        body = response.text
+        print("Checking: stream terminated with [DONE]...")
+        assert "[DONE]" in body
+        print("✅ Pre-first-chunk error ended stream gracefully (no crash)")

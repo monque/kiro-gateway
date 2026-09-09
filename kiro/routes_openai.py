@@ -396,12 +396,18 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                 client_disconnected = True
                                 logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
                             except Exception as e:
+                                # Starlette sends the HTTP response headers BEFORE the
+                                # first body chunk is produced, so by the time any error
+                                # is raised here the response has already started. The HTTP
+                                # status can no longer be changed, and re-raising would
+                                # crash the server with "Caught handled exception, but
+                                # response already started". Instead we end the stream
+                                # gracefully after sending [DONE] to unblock the client.
                                 streaming_error = e
                                 try:
                                     yield "data: [DONE]\n\n"
                                 except Exception:
                                     pass
-                                raise
                             finally:
                                 await http_client.close()
                                 if streaming_error:
@@ -693,14 +699,18 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     client_disconnected = True
                     logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
                 except Exception as e:
+                    # Starlette sends the HTTP response headers BEFORE the first
+                    # body chunk is produced, so by the time any error is raised
+                    # here the response has already started. The HTTP status can no
+                    # longer be changed, and re-raising would crash the server with
+                    # "Caught handled exception, but response already started".
+                    # Instead we end the stream gracefully after sending [DONE] to
+                    # unblock the client (so it doesn't hang waiting for data).
                     streaming_error = e
-                    # Try to send [DONE] to client before finishing
-                    # so client doesn't "hang" waiting for data
                     try:
                         yield "data: [DONE]\n\n"
                     except Exception:
                         pass  # Client already disconnected
-                    raise
                 finally:
                     await http_client.close()
                     # Log access log for streaming (success or error)
