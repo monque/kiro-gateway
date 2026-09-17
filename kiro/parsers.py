@@ -246,6 +246,7 @@ class AwsEventStreamParser:
         ('{"followupPrompt":', 'followup'),
         ('{"usage":', 'usage'),
         ('{"contextUsagePercentage":', 'context_usage'),
+        ('{"stopDetails":', 'stop_details'),
     ]
     
     def __init__(self):
@@ -297,6 +298,8 @@ class AwsEventStreamParser:
             
             try:
                 data = json.loads(json_str)
+                # earliest_type is guaranteed non-None when earliest_pos != -1
+                assert earliest_type is not None
                 event = self._process_event(data, earliest_type)
                 if event:
                     events.append(event)
@@ -328,6 +331,8 @@ class AwsEventStreamParser:
             return {"type": "usage", "data": data.get('usage', 0)}
         elif event_type == 'context_usage':
             return {"type": "context_usage", "data": data.get('contextUsagePercentage', 0)}
+        elif event_type == 'stop_details':
+            return self._process_stop_details_event(data)
         
         return None
     
@@ -338,7 +343,6 @@ class AwsEventStreamParser:
         # Skip followupPrompt
         if data.get('followupPrompt'):
             return None
-        
         # Deduplicate repeating content
         if content == self.last_content:
             return None
@@ -346,6 +350,38 @@ class AwsEventStreamParser:
         self.last_content = content
         
         return {"type": "content", "data": content}
+    
+    def _process_stop_details_event(self, data: dict) -> Optional[Dict[str, Any]]:
+        """
+        Processes stopDetails event (upstream refusal).
+        
+        Kiro API sends this event when the upstream model (Bedrock) refuses
+        to continue - e.g. content filter categories CYBER, REASONING_EXTRACTION.
+        The stream stops with stopReason=CONTENT_FILTERED, which would otherwise
+        look like a normal empty response.
+        
+        Args:
+            data: Parsed JSON with stopDetails and stopReason
+        
+        Returns:
+            Event dict {"type": "stop_details", "data": {...}} if the event
+            contains a refusal, otherwise None
+        """
+        stop_details = data.get('stopDetails', {})
+        refusal = stop_details.get('refusal') if isinstance(stop_details, dict) else None
+        
+        if not isinstance(refusal, dict):
+            # No refusal info - treat as regular (non-refusal) stop
+            return None
+        
+        return {
+            "type": "stop_details",
+            "data": {
+                "stopReason": data.get('stopReason', ''),
+                "refusalCategory": refusal.get('category', 'UNKNOWN'),
+                "refusalExplanation": refusal.get('explanation', ''),
+            }
+        }
     
     def _process_tool_start_event(self, data: dict) -> Optional[Dict[str, Any]]:
         """Processes tool call start."""

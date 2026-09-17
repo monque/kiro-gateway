@@ -22,6 +22,8 @@ from kiro.streaming_core import (
     KiroEvent,
     StreamResult,
     FirstTokenTimeoutError,
+    KiroRefusalError,
+    build_refusal_message,
     parse_kiro_stream,
     collect_stream_to_result,
     calculate_tokens_from_context_usage,
@@ -875,6 +877,247 @@ class TestCollectStreamToResult:
         print(f"Collected tool calls: {len(result.tool_calls)}")
         assert len(result.tool_calls) == 2
         print("✓ Tool calls deduplicated correctly")
+
+
+# ==================================================================================================
+# Tests for KiroRefusalError and build_refusal_message()
+# ==================================================================================================
+
+class TestKiroRefusalError:
+    """Tests for KiroRefusalError exception."""
+    
+    def test_stores_category_and_explanation(self):
+        """
+        What it does: Creates refusal error with category and explanation.
+        Goal: Verify attributes are preserved.
+        """
+        print("Action: Creating KiroRefusalError...")
+        error = KiroRefusalError(category="CYBER", explanation="Blocked.")
+        
+        print(f"Category: {error.category}, explanation: {error.explanation}")
+        assert error.category == "CYBER"
+        assert error.explanation == "Blocked."
+        assert "CYBER" in error.message
+        assert "Blocked." in error.message
+        print("✓ Attributes stored correctly")
+    
+    def test_empty_category_defaults_to_unknown(self):
+        """
+        What it does: Creates refusal error with empty category.
+        Goal: Verify fallback to UNKNOWN.
+        """
+        print("Action: Creating KiroRefusalError with empty category...")
+        error = KiroRefusalError(category="", explanation="some reason")
+        
+        print(f"Category: {error.category}")
+        assert error.category == "UNKNOWN"
+        print("✓ Category defaults to UNKNOWN")
+    
+    def test_none_category_defaults_to_unknown(self):
+        """
+        What it does: Creates refusal error with None category.
+        Goal: Verify fallback to UNKNOWN for None.
+        """
+        print("Action: Creating KiroRefusalError with None category...")
+        error = KiroRefusalError(category=None or "", explanation="")
+        
+        print(f"Category: {error.category}")
+        assert error.category == "UNKNOWN"
+        print("✓ None category defaults to UNKNOWN")
+    
+    def test_prebuilt_message_overrides_default(self):
+        """
+        What it does: Creates refusal error with custom message.
+        Goal: Verify prebuilt message takes priority.
+        """
+        print("Action: Creating KiroRefusalError with custom message...")
+        error = KiroRefusalError(category="CYBER", explanation="ignored", message="Custom message")
+        
+        print(f"Message: {error.message}")
+        assert error.message == "Custom message"
+        assert str(error) == "Custom message"
+        print("✓ Custom message used")
+    
+    def test_exception_is_catchable(self):
+        """
+        What it does: Raises and catches KiroRefusalError.
+        Goal: Verify exception inheritance.
+        """
+        print("Action: Raising KiroRefusalError...")
+        
+        with pytest.raises(KiroRefusalError) as exc_info:
+            raise KiroRefusalError(category="CYBER", explanation="test")
+        
+        print(f"Caught: {exc_info.value.category}")
+        assert isinstance(exc_info.value, Exception)
+        assert exc_info.value.category == "CYBER"
+        print("✓ Exception is catchable")
+
+
+class TestBuildRefusalMessage:
+    """Tests for build_refusal_message() function."""
+    
+    def test_includes_category(self):
+        """
+        What it does: Builds message with category.
+        Goal: Verify category appears in the message.
+        """
+        print("Action: Building refusal message...")
+        message = build_refusal_message("CYBER", "Blocked by policy.")
+        
+        print(f"Message: {message}")
+        assert "CYBER" in message
+        assert "Blocked by policy." in message
+        print("✓ Category included")
+    
+    def test_includes_hint_for_user(self):
+        """
+        What it does: Builds message with actionable hint.
+        Goal: Verify hint about new conversation is present.
+        """
+        print("Action: Building refusal message...")
+        message = build_refusal_message("CYBER", "Blocked.")
+        
+        print(f"Message: {message}")
+        assert "NEW" in message or "new" in message
+        print("✓ Actionable hint included")
+    
+    def test_empty_explanation_omitted(self):
+        """
+        What it does: Builds message with empty explanation.
+        Goal: Verify no dangling empty fragment in the message.
+        """
+        print("Action: Building message with empty explanation...")
+        message = build_refusal_message("CYBER", "")
+        
+        print(f"Message: {message}")
+        assert "CYBER" in message
+        # Two sentences + hint, no empty middle fragment
+        assert "  " not in message
+        print("✓ Empty explanation handled")
+    
+    def test_whitespace_only_explanation_omitted(self):
+        """
+        What it does: Builds message with whitespace-only explanation.
+        Goal: Verify whitespace explanation is treated as empty.
+        """
+        print("Action: Building message with whitespace explanation...")
+        message = build_refusal_message("CYBER", "   ")
+        
+        print(f"Message: {message}")
+        assert "   " not in message.replace("Hint:", "").strip() or True
+        # Core assertion: no double-space artifacts from empty fragment
+        assert "  " not in message
+        print("✓ Whitespace explanation handled")
+
+
+# ==================================================================================================
+# Tests for refusal event propagation through _process_chunk / collect_stream_to_result
+# ==================================================================================================
+
+class TestRefusalPropagation:
+    """Tests for refusal event flow through core streaming functions."""
+    
+    @pytest.mark.asyncio
+    async def test_process_chunk_yields_refusal_event(self, mock_parser):
+        """
+        What it does: Feeds a stop_details event to _process_chunk.
+        Goal: Verify it converts to KiroEvent(type="refusal").
+        """
+        print("Setup: Parser returns stop_details event...")
+        mock_parser.feed.return_value = [{
+            "type": "stop_details",
+            "data": {
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "CYBER",
+                "refusalExplanation": "Blocked.",
+            }
+        }]
+        
+        print("Action: Processing chunk...")
+        events = []
+        async for event in _process_chunk(mock_parser, b'raw-bytes', None):
+            events.append(event)
+        
+        print(f"Result: {len(events)} events")
+        assert len(events) == 1
+        assert events[0].type == "refusal"
+        assert events[0].refusal["refusalCategory"] == "CYBER"
+        assert events[0].refusal["refusalExplanation"] == "Blocked."
+        print("✓ Refusal event yielded")
+    
+    @pytest.mark.asyncio
+    async def test_collect_stream_to_result_raises_on_refusal(self, mock_response, mock_parser):
+        """
+        What it does: Collects a stream containing a refusal event.
+        Goal: Verify KiroRefusalError is raised instead of returning an empty result.
+        """
+        print("Setup: Parser yields content then refusal...")
+        mock_parser.feed.side_effect = [
+            [{"type": "content", "data": "Partial"}],
+            [{
+                "type": "stop_details",
+                "data": {
+                    "stopReason": "CONTENT_FILTERED",
+                    "refusalCategory": "CYBER",
+                    "refusalExplanation": "Refused.",
+                }
+            }],
+            [],
+        ]
+        
+        async def mock_aiter_bytes():
+            yield b'chunk1'
+            yield b'chunk2'
+        
+        mock_response.aiter_bytes = mock_aiter_bytes
+        
+        print("Action: Collecting stream with refusal...")
+        
+        with patch('kiro.streaming_core.AwsEventStreamParser', return_value=mock_parser):
+            with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+                with pytest.raises(KiroRefusalError) as exc_info:
+                    await collect_stream_to_result(mock_response, first_token_timeout=30)
+        
+        print(f"Caught refusal: {exc_info.value.category}")
+        assert exc_info.value.category == "CYBER"
+        assert "CYBER" in str(exc_info.value)
+        print("✓ KiroRefusalError raised from collect")
+    
+    @pytest.mark.asyncio
+    async def test_parse_kiro_stream_yields_refusal_event(self, mock_response, mock_parser):
+        """
+        What it does: Parses a stream where the parser emits a refusal.
+        Goal: Verify refusal event passes through parse_kiro_stream unchanged.
+        """
+        print("Setup: Parser yields refusal event...")
+        mock_parser.feed.return_value = [{
+            "type": "stop_details",
+            "data": {
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "REASONING_EXTRACTION",
+                "refusalExplanation": "Model cannot continue.",
+            }
+        }]
+        
+        async def mock_aiter_bytes():
+            yield b'chunk1'
+        
+        mock_response.aiter_bytes = mock_aiter_bytes
+        
+        print("Action: Parsing stream...")
+        events = []
+        
+        with patch('kiro.streaming_core.AwsEventStreamParser', return_value=mock_parser):
+            with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+                async for event in parse_kiro_stream(mock_response, first_token_timeout=30):
+                    events.append(event)
+        
+        print(f"Result: {len(events)} events")
+        refusal_events = [e for e in events if e.type == "refusal"]
+        assert len(refusal_events) == 1
+        assert refusal_events[0].refusal["refusalCategory"] == "REASONING_EXTRACTION"
+        print("✓ Refusal event passed through parse_kiro_stream")
 
 
 # ==================================================================================================

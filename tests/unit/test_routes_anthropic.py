@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 
 from kiro.routes_anthropic import verify_anthropic_api_key, router
 from kiro.config import PROXY_API_KEY
+from kiro.streaming_core import KiroRefusalError
 
 
 # =============================================================================
@@ -2519,3 +2520,113 @@ class TestCountTokensEndpoint:
         assert data["input_tokens"] > 0
         
         print("✅ max_tokens is NOT required for count_tokens")
+
+# =============================================================================
+# Tests for upstream refusal handling (stopDetails / CONTENT_FILTERED)
+# =============================================================================
+
+class TestMessagesRefusal:
+    """Tests for upstream refusal surfacing in /v1/messages."""
+
+    def test_nonstreaming_refusal_returns_400_with_reason(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Returns 400 with refusal reason when collect raises KiroRefusalError.
+        Purpose: Ensure refusal is an explicit error, not a fake-success empty response.
+        """
+        print("Setup: Mock collect_anthropic_response raising KiroRefusalError...")
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        async def raise_refusal(*args, **kwargs):
+            raise KiroRefusalError(category="CYBER", explanation="The selected model cannot continue this conversation.")
+
+        with patch('kiro.routes_anthropic.collect_anthropic_response', side_effect=raise_refusal), \
+             patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=mock_response):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-opus-5",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "Hello"}]
+                }
+            )
+
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 400
+
+        body = response.json()
+        print(f"Body: {body}")
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "CYBER" in body["error"]["message"]
+        assert "cannot continue" in body["error"]["message"]
+        print("✅ Non-streaming refusal returned 400 with reason")
+
+    def test_streaming_refusal_emits_error_event(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Emits Anthropic error SSE event when stream raises KiroRefusalError.
+        Purpose: Ensure streaming clients see the refusal reason.
+        """
+        print("Setup: Mock streaming generator raising KiroRefusalError...")
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        async def mock_stream_with_retry(*args, **kwargs):
+            yield 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n'
+            raise KiroRefusalError(category="CYBER", explanation="Refused.")
+
+        with patch('kiro.routes_anthropic.stream_with_first_token_retry_anthropic', mock_stream_with_retry), \
+             patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=mock_response):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-opus-5",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": True
+                }
+            )
+
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 200
+
+        body = response.text
+        print(f"Body contains error event: {'event: error' in body}")
+        assert "event: error" in body
+        assert "invalid_request_error" in body
+        assert "CYBER" in body
+        print("✅ Streaming refusal emitted error event with reason")
+
+    def test_nonstreaming_refusal_logged_as_warning_not_500(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Returns 400 (not 500) for content filter refusal.
+        Purpose: Ensure refusal is not treated as an internal server error.
+        """
+        print("Setup: Mock collect raising KiroRefusalError...")
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        async def raise_refusal(*args, **kwargs):
+            raise KiroRefusalError(category="REASONING_EXTRACTION", explanation="Refused.")
+
+        with patch('kiro.routes_anthropic.collect_anthropic_response', side_effect=raise_refusal), \
+             patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=mock_response):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-opus-5",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "Hello"}]
+                }
+            )
+
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 400
+        assert "REASONING_EXTRACTION" in response.json()["error"]["message"]
+        print("✅ Refusal returned 400 with category")

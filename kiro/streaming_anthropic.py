@@ -43,6 +43,7 @@ from kiro.streaming_core import (
     parse_kiro_stream,
     collect_stream_to_result,
     FirstTokenTimeoutError,
+    KiroRefusalError,
     KiroEvent,
     calculate_tokens_from_context_usage,
     stream_with_first_token_retry,
@@ -159,6 +160,7 @@ async def stream_kiro_to_anthropic(
     
     Raises:
         FirstTokenTimeoutError: If first token not received within timeout
+        KiroRefusalError: If upstream refused to continue (content filter)
     """
     message_id = generate_message_id()
     input_tokens = 0
@@ -522,6 +524,30 @@ async def stream_kiro_to_anthropic(
                 context_usage_percentage = event.context_usage_percentage
             elif event.type == "usage" and event.usage:
                 upstream_cache_usage.update(_extract_cache_usage_fields(event.usage))
+            
+            elif event.type == "refusal" and event.refusal:
+                # Upstream refused to continue (content filter).
+                # Close any open blocks, then raise - the route-level
+                # stream_wrapper converts the exception into an Anthropic
+                # "error" SSE event so clients see the refusal reason.
+                if thinking_block_started and thinking_block_index is not None:
+                    yield format_sse_event("content_block_stop", {
+                        "type": "content_block_stop",
+                        "index": thinking_block_index
+                    })
+                    thinking_block_started = False
+                
+                if text_block_started and text_block_index is not None:
+                    yield format_sse_event("content_block_stop", {
+                        "type": "content_block_stop",
+                        "index": text_block_index
+                    })
+                    text_block_started = False
+                
+                raise KiroRefusalError(
+                    category=event.refusal.get("refusalCategory", "UNKNOWN"),
+                    explanation=event.refusal.get("refusalExplanation", "")
+                )
         
         # Track completion signals for truncation detection
         stream_completed_normally = context_usage_percentage is not None
@@ -694,6 +720,11 @@ async def stream_kiro_to_anthropic(
         
     except FirstTokenTimeoutError:
         raise
+    except KiroRefusalError:
+        # Upstream refusal - propagate without emitting an error event here;
+        # the route-level stream_wrapper converts it into a single
+        # Anthropic "error" SSE event for the client.
+        raise
     except GeneratorExit:
         logger.debug("Client disconnected (GeneratorExit)")
         raise
@@ -743,6 +774,9 @@ async def collect_anthropic_response(
     
     Returns:
         Dictionary with full response in Anthropic Messages format
+    
+    Raises:
+        KiroRefusalError: If upstream refused to continue (content filter)
     """
     message_id = generate_message_id()
     

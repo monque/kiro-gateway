@@ -561,6 +561,162 @@ class TestAwsEventStreamParserFeed:
         assert len(events) == 1
 
 
+class TestAwsEventStreamParserStopDetails:
+    """Tests for stopDetails (upstream refusal) event parsing."""
+    
+    def test_parses_cyber_refusal(self, aws_event_parser):
+        """
+        What it does: Tests parsing of CYBER content filter refusal.
+        Goal: Ensure refusal category and explanation are extracted.
+        """
+        print("Setup: Chunk with CYBER refusal...")
+        chunk = (
+            b'{"stopDetails":{"refusal":{"category":"CYBER",'
+            b'"explanation":"The selected model cannot continue this conversation."}},'
+            b'"stopReason":"CONTENT_FILTERED"}'
+        )
+        
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+        
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["type"] == "stop_details"
+        assert events[0]["data"]["refusalCategory"] == "CYBER"
+        assert events[0]["data"]["refusalExplanation"] == "The selected model cannot continue this conversation."
+        assert events[0]["data"]["stopReason"] == "CONTENT_FILTERED"
+    
+    def test_parses_reasoning_extraction_refusal(self, aws_event_parser):
+        """
+        What it does: Tests parsing of REASONING_EXTRACTION refusal.
+        Goal: Ensure another refusal category is extracted correctly.
+        """
+        print("Setup: Chunk with REASONING_EXTRACTION refusal...")
+        chunk = (
+            b'{"stopDetails":{"refusal":{"category":"REASONING_EXTRACTION",'
+            b'"explanation":"Model cannot continue."}},'
+            b'"stopReason":"CONTENT_FILTERED"}'
+        )
+        
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+        
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["data"]["refusalCategory"] == "REASONING_EXTRACTION"
+    
+    def test_refusal_split_across_chunks(self, aws_event_parser):
+        """
+        What it does: Tests refusal JSON split across multiple chunks.
+        Goal: Ensure partial refusal events are buffered and assembled.
+        """
+        print("Setup: Refusal split into two chunks...")
+        chunk1 = b'{"stopDetails":{"refusal":{"category":"CY'
+        chunk2 = b'BER","explanation":"nope"}},"stopReason":"CONTENT_FILTERED"}'
+        
+        print("Action: Parsing chunks...")
+        events1 = aws_event_parser.feed(chunk1)
+        events2 = aws_event_parser.feed(chunk2)
+        
+        print(f"First result: {events1}, second result: {events2}")
+        assert len(events1) == 0
+        assert len(events2) == 1
+        assert events2[0]["type"] == "stop_details"
+        assert events2[0]["data"]["refusalCategory"] == "CYBER"
+    
+    def test_refusal_mixed_with_other_events(self, aws_event_parser):
+        """
+        What it does: Tests refusal arriving after content events.
+        Goal: Ensure all events are extracted in order.
+        """
+        print("Setup: Content followed by refusal...")
+        chunk = (
+            b'{"content":"Partial answer"}'
+            b'{"stopDetails":{"refusal":{"category":"CYBER","explanation":""}},'
+            b'"stopReason":"CONTENT_FILTERED"}'
+        )
+        
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+        
+        print(f"Result: {events}")
+        assert len(events) == 2
+        assert events[0]["type"] == "content"
+        assert events[1]["type"] == "stop_details"
+        assert events[1]["data"]["refusalCategory"] == "CYBER"
+    
+    def test_stop_details_without_refusal_returns_none(self, aws_event_parser):
+        """
+        What it does: Tests stopDetails event without refusal payload.
+        Goal: Ensure non-refusal stopDetails is ignored (returns no event).
+        """
+        print("Setup: stopDetails without refusal key...")
+        chunk = b'{"stopDetails":{},"stopReason":"END_TURN"}'
+        
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+        
+        print(f"Result: {events}")
+        assert len(events) == 0
+    
+    def test_refusal_missing_category_defaults_to_unknown(self, aws_event_parser):
+        """
+        What it does: Tests refusal payload without category field.
+        Goal: Ensure missing category falls back to UNKNOWN.
+        """
+        print("Setup: Refusal without category...")
+        chunk = (
+            b'{"stopDetails":{"refusal":{"explanation":"some reason"}},'
+            b'"stopReason":"CONTENT_FILTERED"}'
+        )
+        
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+        
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["data"]["refusalCategory"] == "UNKNOWN"
+        assert events[0]["data"]["refusalExplanation"] == "some reason"
+    
+    def test_refusal_missing_explanation_defaults_to_empty(self, aws_event_parser):
+        """
+        What it does: Tests refusal payload without explanation field.
+        Goal: Ensure missing explanation falls back to empty string.
+        """
+        print("Setup: Refusal without explanation...")
+        chunk = (
+            b'{"stopDetails":{"refusal":{"category":"CYBER"}},'
+            b'"stopReason":"CONTENT_FILTERED"}'
+        )
+        
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+        
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["data"]["refusalCategory"] == "CYBER"
+        assert events[0]["data"]["refusalExplanation"] == ""
+    
+    def test_refusal_explanation_with_escaped_quotes(self, aws_event_parser):
+        """
+        What it does: Tests refusal explanation containing escaped quotes.
+        Goal: Ensure JSON with special characters inside explanation parses.
+        """
+        print("Setup: Explanation with escaped quotes...")
+        chunk = (
+            b'{"stopDetails":{"refusal":{"category":"CYBER",'
+            b'"explanation":"Cannot \\"continue\\" this"}},'
+            b'"stopReason":"CONTENT_FILTERED"}'
+        )
+        
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+        
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["data"]["refusalExplanation"] == 'Cannot "continue" this'
+
+
 class TestAwsEventStreamParserToolCalls:
     """Tests for tool calls parsing."""
     

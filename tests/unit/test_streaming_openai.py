@@ -22,6 +22,7 @@ from kiro.streaming_openai import (
     stream_with_first_token_retry,
     collect_stream_response,
     FirstTokenTimeoutError,
+    KiroRefusalError,
 )
 from kiro.streaming_core import KiroEvent
 
@@ -1485,3 +1486,154 @@ class TestStreamingOpenaiTruncationDetection:
         # Should extract "length" from streaming chunks
         assert result["choices"][0]["finish_reason"] == "length"
         print("✓ collect_stream_response extracts finish_reason correctly")
+
+
+# ==================================================================================================
+# Tests for upstream refusal handling
+# ==================================================================================================
+
+class TestStreamingOpenaiRefusal:
+    """Tests for upstream refusal handling in OpenAI streaming."""
+    
+    @pytest.mark.asyncio
+    async def test_emits_error_chunk_on_refusal(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Emits OpenAI error chunk when upstream refuses.
+        Goal: Verify refusal is surfaced as an error, not a fake-success empty response.
+        """
+        print("Setup: Mock stream with immediate refusal...")
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="refusal", refusal={
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "CYBER",
+                "refusalExplanation": "The selected model cannot continue this conversation.",
+            })
+        
+        print("Action: Streaming to OpenAI format...")
+        chunks = []
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                async for chunk in stream_kiro_to_openai(
+                    mock_http_client, mock_response, "claude-opus-5",
+                    mock_model_cache, mock_auth_manager
+                ):
+                    chunks.append(chunk)
+        
+        print(f"Received {len(chunks)} chunks")
+        
+        # Error chunk + [DONE]
+        assert len(chunks) == 2
+        error_chunk = chunks[0]
+        assert error_chunk.startswith("data: ")
+        payload = json.loads(error_chunk[len("data:"):].strip())
+        assert "error" in payload
+        assert payload["error"]["code"] == "CYBER"
+        assert payload["error"]["type"] == "upstream_refusal"
+        assert "CYBER" in payload["error"]["message"]
+        assert chunks[-1] == "data: [DONE]\n\n"
+        print("✓ Error chunk emitted with refusal details")
+    
+    @pytest.mark.asyncio
+    async def test_error_chunk_after_partial_content(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Emits error chunk after partial content was streamed.
+        Goal: Verify partial content is preserved and refusal terminates the stream.
+        """
+        print("Setup: Mock stream with content then refusal...")
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Partial answer")
+            yield KiroEvent(type="refusal", refusal={
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "CYBER",
+                "refusalExplanation": "Refused.",
+            })
+        
+        print("Action: Streaming to OpenAI format...")
+        chunks = []
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                async for chunk in stream_kiro_to_openai(
+                    mock_http_client, mock_response, "claude-opus-5",
+                    mock_model_cache, mock_auth_manager
+                ):
+                    chunks.append(chunk)
+        
+        print(f"Received {len(chunks)} chunks")
+        
+        # First chunk = partial content, then error, then [DONE]
+        assert '"Partial answer"' in chunks[0]
+        error_chunk = chunks[1]
+        payload = json.loads(error_chunk[len("data:"):].strip())
+        assert payload["error"]["code"] == "CYBER"
+        assert chunks[-1] == "data: [DONE]\n\n"
+        # No normal finish chunk with a non-null finish_reason after refusal
+        finish_chunks = [
+            c for c in chunks
+            if '"finish_reason": "stop"' in c or '"finish_reason": "length"' in c or '"finish_reason": "tool_calls"' in c
+        ]
+        assert len(finish_chunks) == 0
+        print("✓ Partial content preserved, refusal terminates stream")
+    
+    @pytest.mark.asyncio
+    async def test_collect_raises_on_refusal(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Non-streaming collect raises KiroRefusalError on refusal.
+        Goal: Verify refusal becomes an explicit error, not an empty response.
+        """
+        print("Setup: Mock stream with refusal...")
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="refusal", refusal={
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "CYBER",
+                "refusalExplanation": "Refused.",
+            })
+        
+        print("Action: Collecting stream response...")
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                with pytest.raises(KiroRefusalError) as exc_info:
+                    await collect_stream_response(
+                        mock_http_client, mock_response, "claude-opus-5",
+                        mock_model_cache, mock_auth_manager
+                    )
+        
+        print(f"Caught: {exc_info.value.category}")
+        assert exc_info.value.category == "CYBER"
+        assert "CYBER" in str(exc_info.value)
+        print("✓ KiroRefusalError raised from collect_stream_response")
+    
+    @pytest.mark.asyncio
+    async def test_refusal_missing_category_defaults_to_unknown(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Handles refusal payload with missing category.
+        Goal: Verify fallback to UNKNOWN category.
+        """
+        print("Setup: Mock stream with malformed refusal...")
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="refusal", refusal={
+                "stopReason": "CONTENT_FILTERED",
+                "refusalExplanation": "",
+            })
+        
+        print("Action: Streaming to OpenAI format...")
+        chunks = []
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                async for chunk in stream_kiro_to_openai(
+                    mock_http_client, mock_response, "claude-opus-5",
+                    mock_model_cache, mock_auth_manager
+                ):
+                    chunks.append(chunk)
+        
+        print(f"Received {len(chunks)} chunks")
+        payload = json.loads(chunks[0][len("data:"):].strip())
+        assert payload["error"]["code"] == "UNKNOWN"
+        print("✓ Missing category defaults to UNKNOWN")

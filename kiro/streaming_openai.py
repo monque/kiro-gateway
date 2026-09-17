@@ -49,6 +49,8 @@ from kiro.tokenizer import count_tokens, count_message_tokens, count_tools_token
 from kiro.streaming_core import (
     parse_kiro_stream,
     FirstTokenTimeoutError,
+    KiroRefusalError,
+    build_refusal_message,
     KiroEvent,
     calculate_tokens_from_context_usage,
     stream_with_first_token_retry as stream_with_first_token_retry_core,
@@ -66,7 +68,13 @@ except ImportError:
 
 
 # Re-export FirstTokenTimeoutError for backward compatibility
-__all__ = ['FirstTokenTimeoutError', 'stream_kiro_to_openai', 'stream_with_first_token_retry', 'collect_stream_response']
+__all__ = [
+    'FirstTokenTimeoutError',
+    'KiroRefusalError',
+    'stream_kiro_to_openai',
+    'stream_with_first_token_retry',
+    'collect_stream_response'
+]
 
 
 async def stream_kiro_to_openai_internal(
@@ -267,6 +275,27 @@ async def stream_kiro_to_openai_internal(
             
             elif event.type == "context_usage" and event.context_usage_percentage is not None:
                 context_usage_percentage = event.context_usage_percentage
+            
+            elif event.type == "refusal" and event.refusal:
+                # Upstream refused to continue (content filter).
+                # Emit an explicit error chunk instead of a fake-success
+                # empty response, then terminate the stream cleanly.
+                category = event.refusal.get("refusalCategory", "UNKNOWN")
+                explanation = event.refusal.get("refusalExplanation", "")
+                refusal_message = build_refusal_message(category, explanation)
+                
+                logger.warning(f"Terminating OpenAI stream after upstream refusal: {category}")
+                
+                error_chunk = {
+                    "error": {
+                        "message": refusal_message,
+                        "type": "upstream_refusal",
+                        "code": category,
+                    }
+                }
+                yield f"data: {json.dumps(error_chunk, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
         
         # Track completion signals for truncation detection
         received_usage = metering_data is not None
@@ -599,6 +628,9 @@ async def collect_stream_response(
     
     Returns:
         Dictionary with full response in OpenAI chat.completion format
+    
+    Raises:
+        KiroRefusalError: If upstream refused to continue (content filter)
     """
     full_content = ""
     full_reasoning_content = ""
@@ -625,6 +657,15 @@ async def collect_stream_response(
         
         try:
             chunk_data = json.loads(data_str)
+            
+            # Detect upstream refusal error chunks (emitted by stream_kiro_to_openai)
+            if isinstance(chunk_data, dict) and "error" in chunk_data:
+                error_info = chunk_data["error"] or {}
+                raise KiroRefusalError(
+                    category=str(error_info.get("code", "UNKNOWN")),
+                    explanation="",
+                    message=str(error_info.get("message", "")) or None
+                )
             
             # Extract data from chunk
             delta = chunk_data.get("choices", [{}])[0].get("delta", {})

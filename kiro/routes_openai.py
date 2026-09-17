@@ -49,6 +49,7 @@ from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver
 from kiro.converters_openai import build_kiro_payload
 from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response, stream_with_first_token_retry
+from kiro.streaming_core import KiroRefusalError
 from kiro.http_client import KiroHttpClient
 from kiro.utils import generate_conversation_id
 from kiro.config import WEB_SEARCH_ENABLED
@@ -428,15 +429,35 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     
                     else:
                         # Non-streaming mode
-                        openai_response = await collect_stream_response(
-                            http_client.client,
-                            response,
-                            request_data.model,
-                            model_cache,
-                            auth_manager,
-                            request_messages=messages_for_tokenizer,
-                            request_tools=tools_for_tokenizer
-                        )
+                        try:
+                            openai_response = await collect_stream_response(
+                                http_client.client,
+                                response,
+                                request_data.model,
+                                model_cache,
+                                auth_manager,
+                                request_messages=messages_for_tokenizer,
+                                request_tools=tools_for_tokenizer
+                            )
+                        except KiroRefusalError as e:
+                            # Upstream content filter refusal - return explicit
+                            # error instead of an empty (fake-success) response
+                            await http_client.close()
+                            logger.warning(f"HTTP 400 - POST /v1/chat/completions (non-streaming) - upstream refusal [{e.category}]")
+                            
+                            if debug_logger:
+                                debug_logger.flush_on_error(400, e.message)
+                            
+                            return JSONResponse(
+                                status_code=400,
+                                content={
+                                    "error": {
+                                        "message": e.message,
+                                        "type": "upstream_refusal",
+                                        "code": e.category
+                                    }
+                                }
+                            )
                         
                         await http_client.close()
                         logger.info(f"HTTP 200 - POST /v1/chat/completions (non-streaming) - completed")
@@ -734,15 +755,35 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         else:
             
             # Non-streaming mode - collect entire response
-            openai_response = await collect_stream_response(
-                http_client.client,
-                response,
-                request_data.model,
-                model_cache,
-                auth_manager,
-                request_messages=messages_for_tokenizer,
-                request_tools=tools_for_tokenizer
-            )
+            try:
+                openai_response = await collect_stream_response(
+                    http_client.client,
+                    response,
+                    request_data.model,
+                    model_cache,
+                    auth_manager,
+                    request_messages=messages_for_tokenizer,
+                    request_tools=tools_for_tokenizer
+                )
+            except KiroRefusalError as e:
+                # Upstream content filter refusal - return explicit
+                # error instead of an empty (fake-success) response
+                await http_client.close()
+                logger.warning(f"HTTP 400 - POST /v1/chat/completions (non-streaming) - upstream refusal [{e.category}]")
+                
+                if debug_logger:
+                    debug_logger.flush_on_error(400, e.message)
+                
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "message": e.message,
+                            "type": "upstream_refusal",
+                            "code": e.category
+                        }
+                    }
+                )
             
             await http_client.close()
             

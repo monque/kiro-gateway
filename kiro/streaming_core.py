@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 try:
     from kiro.debug_logger import debug_logger
 except ImportError:
-    debug_logger = None
+    debug_logger = None  # type: ignore[assignment]
 
 
 # ==================================================================================================
@@ -68,7 +68,7 @@ class KiroEvent:
     This format is API-agnostic and can be converted to both OpenAI and Anthropic formats.
     
     Attributes:
-        type: Event type (content, thinking, tool_use, usage, context_usage, error)
+        type: Event type (content, thinking, tool_use, usage, context_usage, refusal, error)
         content: Text content (for content events)
         thinking_content: Thinking/reasoning content (for thinking events)
         tool_use: Tool use data (for tool_use events)
@@ -76,6 +76,7 @@ class KiroEvent:
         context_usage_percentage: Context usage percentage (for context_usage events)
         is_first_thinking_chunk: Whether this is the first thinking chunk
         is_last_thinking_chunk: Whether this is the last thinking chunk
+        refusal: Refusal data (for refusal events): {"stopReason", "refusalCategory", "refusalExplanation"}
     """
     type: str
     content: Optional[str] = None
@@ -85,6 +86,7 @@ class KiroEvent:
     context_usage_percentage: Optional[float] = None
     is_first_thinking_chunk: bool = False
     is_last_thinking_chunk: bool = False
+    refusal: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -109,6 +111,57 @@ class StreamResult:
 class FirstTokenTimeoutError(Exception):
     """Exception raised when first token timeout occurs."""
     pass
+
+
+class KiroRefusalError(Exception):
+    """
+    Exception raised when the upstream model refuses to continue.
+    
+    Kiro/Bedrock content filters can abort a stream with a stopDetails
+    refusal event (e.g. CYBER, REASONING_EXTRACTION categories) and
+    stopReason=CONTENT_FILTERED. Without this exception the refusal
+    would be indistinguishable from an empty response.
+    
+    Attributes:
+        category: Refusal category from upstream (e.g. "CYBER")
+        explanation: Raw upstream explanation text
+        message: User-friendly error message (also used as str())
+    """
+    
+    def __init__(
+        self,
+        category: str = "UNKNOWN",
+        explanation: str = "",
+        message: Optional[str] = None
+    ) -> None:
+        self.category = category or "UNKNOWN"
+        self.explanation = explanation
+        self.message = message or build_refusal_message(self.category, self.explanation)
+        super().__init__(self.message)
+
+
+def build_refusal_message(category: str, explanation: str) -> str:
+    """
+    Build a user-friendly error message for an upstream refusal.
+    
+    Args:
+        category: Refusal category from upstream (e.g. "CYBER")
+        explanation: Raw upstream explanation text (may be empty)
+    
+    Returns:
+        Human-readable message with actionable guidance
+    """
+    parts = [f"Upstream model refused to continue (content filter: {category})."]
+    
+    if explanation and explanation.strip():
+        parts.append(explanation.strip())
+    
+    parts.append(
+        "Hint: refusals are triggered by conversation content - start a NEW "
+        "conversation and rephrase the task, otherwise the refusal will repeat."
+    )
+    
+    return " ".join(parts)
 
 
 # ==================================================================================================
@@ -280,6 +333,14 @@ async def _process_chunk(
         
         elif event["type"] == "context_usage":
             yield KiroEvent(type="context_usage", context_usage_percentage=event["data"])
+        
+        elif event["type"] == "stop_details":
+            refusal_data = event["data"]
+            logger.warning(
+                f"Upstream refusal received: category={refusal_data.get('refusalCategory')}, "
+                f"stopReason={refusal_data.get('stopReason')}"
+            )
+            yield KiroEvent(type="refusal", refusal=refusal_data)
 
 
 # ==================================================================================================
@@ -304,6 +365,9 @@ async def collect_stream_to_result(
     
     Returns:
         StreamResult with full content, thinking, tool calls, and usage
+    
+    Raises:
+        KiroRefusalError: If upstream refused to continue (content filter)
     """
     result = StreamResult()
     full_content_for_bracket_tools = ""
@@ -321,6 +385,13 @@ async def collect_stream_to_result(
             result.usage = event.usage
         elif event.type == "context_usage" and event.context_usage_percentage is not None:
             result.context_usage_percentage = event.context_usage_percentage
+        elif event.type == "refusal" and event.refusal:
+            # Upstream refused to continue - surface as explicit error
+            # instead of returning an empty (fake-success) response
+            raise KiroRefusalError(
+                category=event.refusal.get("refusalCategory", "UNKNOWN"),
+                explanation=event.refusal.get("refusalExplanation", "")
+            )
     
     # Check for bracket-style tool calls in full content
     bracket_tool_calls = parse_bracket_tool_calls(full_content_for_bracket_tools)

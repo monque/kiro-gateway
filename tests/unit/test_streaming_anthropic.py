@@ -24,7 +24,7 @@ from kiro.streaming_anthropic import (
     collect_anthropic_response,
     stream_with_first_token_retry_anthropic,
 )
-from kiro.streaming_core import KiroEvent, StreamResult
+from kiro.streaming_core import KiroEvent, StreamResult, KiroRefusalError
 
 
 # ==================================================================================================
@@ -1667,3 +1667,140 @@ class TestStreamingAnthropicTruncationDetection:
         # Should detect truncation and set max_tokens
         assert result["stop_reason"] == "max_tokens"
         print("✓ collect_anthropic_response detects truncation correctly")
+
+
+# ==================================================================================================
+# Tests for upstream refusal handling
+# ==================================================================================================
+
+class TestStreamingAnthropicRefusal:
+    """Tests for upstream refusal handling in Anthropic streaming."""
+    
+    @pytest.mark.asyncio
+    async def test_raises_kiro_refusal_error_on_refusal(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Raises KiroRefusalError when upstream refuses.
+        Goal: Verify refusal propagates as exception instead of fake-success empty response.
+        """
+        print("Setup: Mock stream with immediate refusal...")
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="refusal", refusal={
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "CYBER",
+                "refusalExplanation": "The selected model cannot continue this conversation.",
+            })
+        
+        print("Action: Streaming to Anthropic format...")
+        chunks = []
+        
+        with pytest.raises(KiroRefusalError) as exc_info:
+            with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+                async for chunk in stream_kiro_to_anthropic(
+                    mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+                ):
+                    chunks.append(chunk)
+        
+        print(f"Caught: {exc_info.value.category}, chunks before raise: {len(chunks)}")
+        assert exc_info.value.category == "CYBER"
+        assert "CYBER" in str(exc_info.value)
+        # message_start is emitted before the refusal arrives
+        assert len(chunks) >= 1
+        assert "message_start" in chunks[0]
+        print("✓ KiroRefusalError raised with refusal details")
+    
+    @pytest.mark.asyncio
+    async def test_closes_open_blocks_before_raising(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Closes open content blocks before raising on refusal.
+        Goal: Verify protocol-clean block termination (content_block_stop events emitted).
+        """
+        print("Setup: Mock stream with content then refusal...")
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Partial answer")
+            yield KiroEvent(type="refusal", refusal={
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "CYBER",
+                "refusalExplanation": "Refused.",
+            })
+        
+        print("Action: Streaming to Anthropic format...")
+        chunks = []
+        
+        with pytest.raises(KiroRefusalError):
+            with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+                async for chunk in stream_kiro_to_anthropic(
+                    mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+                ):
+                    chunks.append(chunk)
+        
+        print(f"Chunks before raise: {len(chunks)}")
+        # Find content_block_stop for the open text block
+        stop_events = [c for c in chunks if "content_block_stop" in c]
+        assert len(stop_events) == 1
+        # No message_delta / message_stop after refusal (stream failed)
+        assert not any("message_delta" in c for c in chunks)
+        assert not any("message_stop" in c for c in chunks)
+        print("✓ Open blocks closed before raising")
+    
+    @pytest.mark.asyncio
+    async def test_collect_propagates_refusal_error(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Non-streaming collect propagates KiroRefusalError.
+        Goal: Verify collect_anthropic_response does not swallow refusal.
+        """
+        print("Setup: Mock stream raising KiroRefusalError...")
+        
+        async def mock_collect_stream_to_result(*args, **kwargs):
+            raise KiroRefusalError(category="CYBER", explanation="Refused.")
+        
+        print("Action: Collecting Anthropic response...")
+        
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', mock_collect_stream_to_result):
+            with pytest.raises(KiroRefusalError) as exc_info:
+                await collect_anthropic_response(
+                    mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+                )
+        
+        print(f"Caught: {exc_info.value.category}")
+        assert exc_info.value.category == "CYBER"
+        print("✓ KiroRefusalError propagated from collect_anthropic_response")
+    
+    @pytest.mark.asyncio
+    async def test_thinking_block_closed_on_refusal(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Closes open thinking block before raising on refusal.
+        Goal: Verify thinking blocks are terminated protocol-clean.
+        """
+        print("Setup: Mock stream with thinking then refusal...")
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="thinking", thinking_content="Thinking...", is_first_thinking_chunk=True)
+            yield KiroEvent(type="refusal", refusal={
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "REASONING_EXTRACTION",
+                "refusalExplanation": "Refused.",
+            })
+        
+        print("Action: Streaming to Anthropic format...")
+        chunks = []
+        
+        with pytest.raises(KiroRefusalError):
+            with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+                with patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+                    async for chunk in stream_kiro_to_anthropic(
+                        mock_response, "claude-opus-5", mock_model_cache, mock_auth_manager
+                    ):
+                        chunks.append(chunk)
+        
+        print(f"Chunks before raise: {len(chunks)}")
+        stop_events = [c for c in chunks if "content_block_stop" in c]
+        assert len(stop_events) == 1
+        assert exc_info_raises_no_message_delta(chunks)
+        print("✓ Thinking block closed before raising")
+
+
+def exc_info_raises_no_message_delta(chunks):
+    """Helper: verify no message_delta events present (stream failed, not completed)."""
+    return not any("message_delta" in c for c in chunks)

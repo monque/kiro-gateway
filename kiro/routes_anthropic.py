@@ -51,6 +51,7 @@ from kiro.streaming_anthropic import (
     stream_with_first_token_retry_anthropic,
 )
 from kiro.http_client import KiroHttpClient
+from kiro.streaming_core import KiroRefusalError
 from kiro.utils import generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
@@ -462,6 +463,15 @@ async def messages(
                             except GeneratorExit:
                                 client_disconnected = True
                                 logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
+                            except KiroRefusalError as e:
+                                # Upstream content filter refusal - emit single
+                                # Anthropic error event with the refusal reason
+                                streaming_error = e
+                                try:
+                                    error_event = f'event: error\ndata: {json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": e.message}})}\n\n'
+                                    yield error_event
+                                except Exception:
+                                    pass
                             except Exception as e:
                                 streaming_error = e
                                 try:
@@ -474,7 +484,11 @@ async def messages(
                                 if streaming_error:
                                     error_type = type(streaming_error).__name__
                                     error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
-                                    logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
+                                    if isinstance(streaming_error, KiroRefusalError):
+                                        # Upstream refusal - expected condition, not a server failure
+                                        logger.warning(f"HTTP 200 - POST /v1/messages (streaming) - upstream refusal [{streaming_error.category}]: {error_msg[:100]}")
+                                    else:
+                                        logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
                                 elif client_disconnected:
                                     logger.info(f"HTTP 200 - POST /v1/messages (streaming) - client disconnected")
                                 else:
@@ -497,15 +511,35 @@ async def messages(
                     
                     else:
                         # Non-streaming mode
-                        anthropic_response = await collect_anthropic_response(
-                            response,
-                            request_data.model,
-                            model_cache,
-                            auth_manager,
-                            request_messages=messages_for_tokenizer,
-                            request_tools=tools_for_tokenizer,
-                            request_system=system_for_tokenizer,
-                        )
+                        try:
+                            anthropic_response = await collect_anthropic_response(
+                                response,
+                                request_data.model,
+                                model_cache,
+                                auth_manager,
+                                request_messages=messages_for_tokenizer,
+                                request_tools=tools_for_tokenizer,
+                                request_system=system_for_tokenizer,
+                            )
+                        except KiroRefusalError as e:
+                            # Upstream content filter refusal - return explicit
+                            # error instead of an empty (fake-success) response
+                            await http_client.close()
+                            logger.warning(f"HTTP 400 - POST /v1/messages (non-streaming) - upstream refusal [{e.category}]")
+                            
+                            if debug_logger:
+                                debug_logger.flush_on_error(400, e.message)
+                            
+                            return JSONResponse(
+                                status_code=400,
+                                content={
+                                    "type": "error",
+                                    "error": {
+                                        "type": "invalid_request_error",
+                                        "message": e.message
+                                    }
+                                }
+                            )
                         
                         await http_client.close()
                         logger.info(f"HTTP 200 - POST /v1/messages (non-streaming) - completed")
@@ -820,6 +854,15 @@ async def messages(
                 except GeneratorExit:
                     client_disconnected = True
                     logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
+                except KiroRefusalError as e:
+                    # Upstream content filter refusal - emit single
+                    # Anthropic error event with the refusal reason
+                    streaming_error = e
+                    try:
+                        error_event = f'event: error\ndata: {json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": e.message}})}\n\n'
+                        yield error_event
+                    except Exception:
+                        pass
                 except Exception as e:
                     streaming_error = e
                     # Send error event to client, then gracefully end the stream
@@ -833,7 +876,11 @@ async def messages(
                     if streaming_error:
                         error_type = type(streaming_error).__name__
                         error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
-                        logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
+                        if isinstance(streaming_error, KiroRefusalError):
+                            # Upstream refusal - expected condition, not a server failure
+                            logger.warning(f"HTTP 200 - POST /v1/messages (streaming) - upstream refusal [{streaming_error.category}]: {error_msg[:100]}")
+                        else:
+                            logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
                     elif client_disconnected:
                         logger.info(f"HTTP 200 - POST /v1/messages (streaming) - client disconnected")
                     else:
@@ -856,15 +903,35 @@ async def messages(
         
         else:
             # Non-streaming mode - collect entire response
-            anthropic_response = await collect_anthropic_response(
-                response,
-                request_data.model,
-                model_cache,
-                auth_manager,
-                request_messages=messages_for_tokenizer,
-                request_tools=tools_for_tokenizer,
-                request_system=system_for_tokenizer,
-            )
+            try:
+                anthropic_response = await collect_anthropic_response(
+                    response,
+                    request_data.model,
+                    model_cache,
+                    auth_manager,
+                    request_messages=messages_for_tokenizer,
+                    request_tools=tools_for_tokenizer,
+                    request_system=system_for_tokenizer,
+                )
+            except KiroRefusalError as e:
+                # Upstream content filter refusal - return explicit
+                # error instead of an empty (fake-success) response
+                await http_client.close()
+                logger.warning(f"HTTP 400 - POST /v1/messages (non-streaming) - upstream refusal [{e.category}]")
+                
+                if debug_logger:
+                    debug_logger.flush_on_error(400, e.message)
+                
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": e.message
+                        }
+                    }
+                )
             
             await http_client.close()
             

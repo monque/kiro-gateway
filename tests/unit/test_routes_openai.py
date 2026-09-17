@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 
 from kiro.routes_openai import verify_api_key, router
 from kiro.config import PROXY_API_KEY, APP_VERSION
+from kiro.streaming_core import KiroRefusalError
 
 
 # =============================================================================
@@ -2106,3 +2107,120 @@ class TestStreamingErrorHandling:
         print("Checking: stream terminated with [DONE]...")
         assert "[DONE]" in body
         print("✅ Pre-first-chunk error ended stream gracefully (no crash)")
+
+# =============================================================================
+# Tests for upstream refusal handling (stopDetails / CONTENT_FILTERED)
+# =============================================================================
+
+class TestChatCompletionsRefusal:
+    """Tests for upstream refusal surfacing in /v1/chat/completions."""
+
+    def test_nonstreaming_refusal_returns_400_with_reason(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Returns 400 with refusal reason when collect raises KiroRefusalError.
+        Purpose: Ensure refusal is an explicit error, not a fake-success empty response.
+        """
+        print("Setup: Mock collect_stream_response raising KiroRefusalError...")
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        async def raise_refusal(*args, **kwargs):
+            raise KiroRefusalError(category="CYBER", explanation="The selected model cannot continue this conversation.")
+
+        with patch('kiro.routes_openai.collect_stream_response', side_effect=raise_refusal), \
+             patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=mock_response):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-opus-5",
+                    "messages": [{"role": "user", "content": "Hello"}]
+                }
+            )
+
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 400
+
+        body = response.json()
+        print(f"Body: {body}")
+        assert body["error"]["type"] == "upstream_refusal"
+        assert body["error"]["code"] == "CYBER"
+        assert "CYBER" in body["error"]["message"]
+        print("✅ Non-streaming refusal returned 400 with reason")
+
+    def test_streaming_refusal_emits_error_chunk(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Emits OpenAI error chunk when upstream refuses mid-stream.
+        Purpose: Ensure streaming clients see the refusal reason.
+        """
+        print("Setup: Mock parse_kiro_stream yielding refusal event...")
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        async def mock_aiter_bytes():
+            yield b'{"content":"ignored"}'
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            from kiro.streaming_core import KiroEvent
+            yield KiroEvent(type="refusal", refusal={
+                "stopReason": "CONTENT_FILTERED",
+                "refusalCategory": "CYBER",
+                "refusalExplanation": "Refused.",
+            })
+
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream), \
+             patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]), \
+             patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=mock_response):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-opus-5",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": True
+                }
+            )
+
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 200
+
+        body = response.text
+        print(f"Body: {body[:200]}")
+        assert '"error"' in body
+        assert '"upstream_refusal"' in body
+        assert "CYBER" in body
+        assert "[DONE]" in body
+        print("✅ Streaming refusal emitted error chunk with reason")
+
+    def test_nonstreaming_refusal_category_included(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Includes refusal category in error response.
+        Purpose: Ensure the category (CYBER, etc.) is visible for troubleshooting.
+        """
+        print("Setup: Mock collect raising KiroRefusalError...")
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        async def raise_refusal(*args, **kwargs):
+            raise KiroRefusalError(category="REASONING_EXTRACTION", explanation="Refused.")
+
+        with patch('kiro.routes_openai.collect_stream_response', side_effect=raise_refusal), \
+             patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=mock_response):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-opus-5",
+                    "messages": [{"role": "user", "content": "Hello"}]
+                }
+            )
+
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "REASONING_EXTRACTION"
+        print("✅ Refusal category included in error response")
