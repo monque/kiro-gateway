@@ -64,6 +64,7 @@ Made with ❤️ by [@Jwadow](https://github.com/jwadow)
 | 🔄 **Retry Logic** | Automatic retries on errors (403, 429, 5xx) |
 | 📋 **Extended model list** | Including versioned models |
 | 🔐 **Smart token management** | Automatic refresh before expiration |
+| 📒 **Token & credit usage ledger** | Append-only JSONL log of tokens, credits and session context per request |
 
 ---
 
@@ -724,6 +725,133 @@ with client.messages.stream(
 ```
 
 </details>
+
+---
+
+## 📒 Token Usage Ledger
+
+The gateway maintains an append-only ledger of actual token and credit consumption: **one JSON line per completed or partially-consumed request**, covering both APIs (OpenAI and Anthropic) and both modes (streaming and non-streaming). Enabled by default.
+
+```env
+# .env
+USAGE_LEDGER_ENABLED="true"              # set "false" to disable
+USAGE_LEDGER_FILE="usage_ledger.jsonl"   # any path; parent dirs auto-created
+```
+
+Each line looks like:
+
+```json
+{
+  "timestamp": "2026-11-26T07:12:26.713+00:00",
+  "api": "openai",
+  "streaming": true,
+  "model": "gpt-5.6-terra",
+  "upstream_model": "gpt-5.6-terra",
+  "account": "/home/user/.aws/sso/cache/kiro-auth-token.json",
+  "conversation_id": "0f3c1d2e9a8b7c6d",
+  "request_id": "chatcmpl-1a2b3c",
+  "status": "completed",
+  "input_tokens": 12013,
+  "output_tokens": 113,
+  "thinking_tokens": 0,
+  "total_tokens": 12126,
+  "input_token_source": "subtraction",
+  "stop_reason": "tool_calls",
+  "duration_ms": 3210,
+  "context_usage_percentage": 6.0065,
+  "context_window": 200000,
+  "credits": {
+    "used": 0.0002606,
+    "unit": "credit",
+    "events": 1,
+    "source": "upstream_metering",
+    "per_1k_input": 0.0000217,
+    "per_1k_output": 0.0023062,
+    "per_1k_total": 0.0000215,
+    "breakdown": [{"unit": "credit", "unit_plural": "credits", "credits": 0.0002606}]
+  },
+  "credits_used": 0.0002606,
+  "cache_read_input_tokens": 0
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `timestamp` | UTC time when the request completed |
+| `api` / `streaming` | API surface and mode used by the client |
+| `model` | Model name as reported to the client |
+| `upstream_model` | Model ID actually sent to Kiro (after alias normalization) |
+| `account` | Credential source; matches account ids in `state.json` for cross-referencing |
+| `conversation_id` | Session identifier; group turns of one agent loop with `--group-by conversation` |
+| `request_id` | Gateway response ID (`chatcmpl-...`/`msg_...`) for cross-referencing logs |
+| `status` | `completed`, `refused`, `error` or `client_disconnected` |
+| `input_tokens` / `output_tokens` / `total_tokens` | Token counts (same numbers as the `usage` field returned to the client) |
+| `thinking_tokens` | Visible reasoning/thinking tokens counted locally |
+| `input_token_source` | `subtraction` = derived from Kiro's context usage (more accurate), `estimated`/`tiktoken` = local estimate fallback |
+| `stop_reason` | How the response ended (`stop`/`end_turn`, `tool_calls`/`tool_use`, `length`/`max_tokens`, `refusal`) |
+| `duration_ms` | Wall-clock duration of the upstream request |
+| `context_usage_percentage` / `context_window` | Kiro context usage and the model window used to convert it to tokens |
+| `credits` | Upstream metering: `used`, `unit`, number of `events`, `source`, derived per-1K ratios and the raw per-event `breakdown` |
+| `credits_used` | Flat backward-compatible alias of `credits.used` |
+| `cache_*_tokens` | Upstream prompt-cache fields, present only when Kiro reports them |
+
+Notes:
+
+- Kiro bills credits in its `meteringEvent`; the gateway now records that value per request (including refusals/errors that consumed credits).
+- Token counts are still gateway estimates (tiktoken + upstream context usage), identical to what clients receive in `usage`.
+- Requests that fail before any output or metering are not recorded; if any output or credits were observed, the entry is written with the appropriate `status`.
+- The file grows unboundedly — rotate or archive it as needed. `tail -f usage_ledger.jsonl` works for live monitoring.
+- A quick audit summary per model from Python:
+
+  ```python
+  from kiro.usage_ledger import read_ledger, summarize_records
+  from pprint import pprint
+  pprint(summarize_records(read_ledger()))
+  ```
+
+### Credit usage report
+
+The ledger ships with a built-in report command:
+
+```bash
+# Daily credit totals (default)
+python -m kiro.usage_report
+
+# Last week, grouped by model
+python -m kiro.usage_report --since 2026-11-19 --group-by model
+
+# Top conversations by credits
+python -m kiro.usage_report --group-by conversation --top 20
+
+# Machine-readable output
+python -m kiro.usage_report --json
+```
+
+Each report shows total credits, credits per request, credits per 1K input/output tokens, token counts, status counts and the selected grouping (`day`, `model`, `upstream_model`, `conversation`, `api`, `status`, `account`).
+
+#### Prompt cache and credit efficiency
+
+Kiro caches repeated prompt prefixes server-side even though the wire carries no `cache_control` field. The cache discount is model-dependent. In live probes with an identical ~2-3K token prefix, the second request with the same conversation ID cost:
+
+| Model family | Second-request discount |
+|--------------|------------------------:|
+| `claude-fable-5.2` | ~19.4x cheaper |
+| `gpt-5.6-terra` / `gpt-5.6-sol` / `gpt-5.6-luna` | ~8.7x - 9.7x cheaper |
+| `claude-haiku-5.5` | ~7.3x cheaper |
+| `kimi-k3` | ~6.8x cheaper |
+| `claude-opus-5.5` / `claude-sonnet-5.5` | ~3.6x cheaper |
+| Other Claude models | ~1.9x cheaper |
+| `grok-4.7`, `deepseek-3.2`, `minimax-m2.x`, `glm-5`, `qwen3-coder-next` | no discount observed |
+
+Caching mechanisms differ:
+
+- **Claude models** cache by **content prefix**: the same prompt prefix is discounted even if the conversation ID changes.
+- **GPT-5.6 models** cache by **conversation ID**: a stable `conversationId` is required. The gateway derives this ID from the system prompt plus the first user message, so a conversation keeps the same ID across turns. A new first message or a changed system prompt starts a cold cache.
+- **Open-weight models** (DeepSeek, MiniMax, GLM, Qwen) and Grok 4.7 showed no cache discount in probes.
+
+Kiro does not report cache-hit token counts, so the ledger exposes the observable proxy: `credits.per_1k_input` per request and the `CR/1K-IN` report column. Falling values across turns of the same `conversation_id` indicate that the prefix cache is working; flat or rising values indicate full-price re-billing of the context.
+
+Measured example at ~27K context with `gpt-5.6-terra` and a stable conversation ID: **4.80 credits cold → 0.48 credits warm (9.9x)**. Long agent loops therefore benefit substantially from a stable system prompt / first message; avoid injecting timestamps or other per-turn randomness into the system prompt.
 
 ---
 
