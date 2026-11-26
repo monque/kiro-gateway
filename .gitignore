@@ -4,6 +4,9 @@
 credentials.json
 state.json
 
+# Usage ledger (token consumption log)
+usage_ledger*.jsonl
+
 # IDE
 .vscode/
 .idea/

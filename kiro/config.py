@@ -552,6 +552,22 @@ ACCOUNT_CACHE_TTL: int = int(os.getenv("ACCOUNT_CACHE_TTL", "43200"))
 STATE_SAVE_INTERVAL_SECONDS: int = int(os.getenv("STATE_SAVE_INTERVAL_SECONDS", "10"))
 
 # ==================================================================================================
+# Usage Ledger Settings
+# ==================================================================================================
+
+# Enable append-only usage ledger: one JSONL line per completed or
+# partially-consumed request (model, upstream model, account, session,
+# input/output/thinking tokens, upstream credits metering, context usage,
+# cache fields and stop reason).
+# Set to "false" to get native behavior with no ledger file written.
+USAGE_LEDGER_ENABLED: bool = os.getenv("USAGE_LEDGER_ENABLED", "true").lower() in ("true", "1", "yes")
+
+# Path to the usage ledger file (JSON Lines format).
+# Parent directories are created automatically. File grows unboundedly;
+# point it elsewhere or rotate it manually if needed.
+USAGE_LEDGER_FILE: str = os.getenv("USAGE_LEDGER_FILE", "usage_ledger.jsonl")
+
+# ==================================================================================================
 # Application Version
 # ==================================================================================================
 

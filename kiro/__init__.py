@@ -85,6 +85,13 @@ from kiro.streaming_openai import (
     collect_stream_response,
 )
 
+# Usage ledger
+from kiro.usage_ledger import (
+    record_usage,
+    read_ledger,
+    summarize_records,
+)
+
 # Exceptions
 from kiro.exceptions import (
     validation_exception_handler,
@@ -130,6 +137,11 @@ __all__ = [
     # Streaming
     "stream_kiro_to_openai",
     "collect_stream_response",
+    
+    # Usage ledger
+    "record_usage",
+    "read_ledger",
+    "summarize_records",
     
     # Exceptions
     "validation_exception_handler",

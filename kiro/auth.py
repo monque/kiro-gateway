@@ -28,6 +28,7 @@ Manages the lifecycle of access tokens:
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -970,6 +971,32 @@ class KiroAuthManager:
     def fingerprint(self) -> str:
         """Unique machine fingerprint."""
         return self._fingerprint
+    
+    @property
+    def account_identifier(self) -> str:
+        """
+        Stable identifier of the credential source backing this manager.
+
+        Matches Account.id used by the account system (see AccountManager),
+        so ledger entries can be cross-referenced with state.json:
+
+        - JSON credentials file path (Kiro IDE) -> same path as Account.id
+        - SQLite database path (kiro-cli) -> same path as Account.id
+        - Direct refresh token -> "refresh_token_<sha256-prefix>",
+          computed exactly like AccountManager does
+        - None of the above (should not happen in practice) -> "unknown"
+
+        Returns:
+            Identifier string of the credential source
+        """
+        if self._creds_file:
+            return self._creds_file
+        if self._sqlite_db:
+            return self._sqlite_db
+        if self._refresh_token:
+            token_hash = hashlib.sha256(self._refresh_token.encode()).hexdigest()[:16]
+            return f"refresh_token_{token_hash}"
+        return "unknown"
     
     @property
     def auth_type(self) -> AuthType:

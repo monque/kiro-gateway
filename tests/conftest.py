@@ -82,22 +82,53 @@ def setup_test_environment(tmp_path_factory):
     creds_file = tmp_dir / "credentials.json"
     creds_file.write_text(json.dumps(credentials_data, indent=2))
     
-    # Patch config paths to use temporary files
+    # Patch config paths to use temporary files.
+    # IMPORTANT: both the module attribute AND the environment variable must be
+    # set. tests/unit/test_config.py reloads the config module (importlib.reload),
+    # which re-reads env vars and would otherwise reset these to the real .env
+    # values. Consequences of missing the env var (observed in practice):
+    # - ACCOUNTS_CONFIG_FILE resets -> tests load the REAL credentials.json ->
+    #   account init "refreshes" against the global network mock -> mock tokens
+    #   are saved over the real ~/.aws/sso/cache/kiro-auth-token.json
+    # - USAGE_LEDGER_FILE resets -> ledger entries pollute the working directory.
+    # load_dotenv(override=False) keeps explicit env vars above .env values.
+    import os
+    
     import kiro.config
     original_creds_file = kiro.config.ACCOUNTS_CONFIG_FILE
     original_state_file = kiro.config.ACCOUNTS_STATE_FILE
+    original_ledger_file = kiro.config.USAGE_LEDGER_FILE
+    original_env = {
+        name: os.environ.get(name)
+        for name in ("ACCOUNTS_CONFIG_FILE", "ACCOUNTS_STATE_FILE", "USAGE_LEDGER_FILE")
+    }
     
-    kiro.config.ACCOUNTS_CONFIG_FILE = str(creds_file)
-    kiro.config.ACCOUNTS_STATE_FILE = str(tmp_dir / "state.json")
+    test_paths = {
+        "ACCOUNTS_CONFIG_FILE": str(creds_file),
+        "ACCOUNTS_STATE_FILE": str(tmp_dir / "state.json"),
+        "USAGE_LEDGER_FILE": str(tmp_dir / "usage_ledger.jsonl"),
+    }
+    for name, value in test_paths.items():
+        os.environ[name] = value
+    kiro.config.ACCOUNTS_CONFIG_FILE = test_paths["ACCOUNTS_CONFIG_FILE"]
+    kiro.config.ACCOUNTS_STATE_FILE = test_paths["ACCOUNTS_STATE_FILE"]
+    kiro.config.USAGE_LEDGER_FILE = test_paths["USAGE_LEDGER_FILE"]
     
     print(f"✅ Test credentials: {creds_file}")
     print(f"✅ Test state: {tmp_dir / 'state.json'}")
+    print(f"✅ Test usage ledger: {tmp_dir / 'usage_ledger.jsonl'}")
     
     yield
     
-    # Restore original paths
+    # Restore original paths and environment
     kiro.config.ACCOUNTS_CONFIG_FILE = original_creds_file
     kiro.config.ACCOUNTS_STATE_FILE = original_state_file
+    kiro.config.USAGE_LEDGER_FILE = original_ledger_file
+    for name, original_value in original_env.items():
+        if original_value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = original_value
     
     print("🧹 Test environment cleaned up")
 

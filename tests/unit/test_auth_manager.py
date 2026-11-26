@@ -502,6 +502,80 @@ class TestKiroAuthManagerProperties:
 
 
 # =============================================================================
+# Tests for account_identifier property (usage ledger cross-referencing)
+# =============================================================================
+
+class TestKiroAuthManagerAccountIdentifier:
+    """Tests for KiroAuthManager.account_identifier property."""
+    
+    def test_account_identifier_returns_creds_file_path(self, tmp_path):
+        """
+        What it does: Verifies identifier for JSON credentials manager.
+        Purpose: Must equal Account.id used by AccountManager (same path).
+        """
+        creds = tmp_path / "kiro-auth-token.json"
+        creds.write_text(json.dumps({
+            "accessToken": "at", "refreshToken": "rt",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+        }))
+        
+        manager = KiroAuthManager(creds_file=str(creds))
+        
+        assert manager.account_identifier == str(creds)
+    
+    def test_account_identifier_returns_sqlite_path(self, tmp_path):
+        """
+        What it does: Verifies identifier for SQLite credentials manager.
+        Purpose: Must equal Account.id used by AccountManager (same path).
+        """
+        db = tmp_path / "data.sqlite3"
+        db.write_bytes(b"")
+        
+        manager = KiroAuthManager(sqlite_db=str(db))
+        
+        assert manager.account_identifier == str(db)
+    
+    def test_account_identifier_matches_account_manager_refresh_token_format(self):
+        """
+        What it does: Compares identifier hash with AccountManager's format.
+        Purpose: refresh_token_<sha256[:16]> must match exactly so ledger
+        entries can be cross-referenced with state.json accounts.
+        """
+        import hashlib
+        token = "some-secret-refresh-token"
+        expected = f"refresh_token_{hashlib.sha256(token.encode()).hexdigest()[:16]}"
+        
+        manager = KiroAuthManager(refresh_token=token)
+        
+        assert manager.account_identifier == expected
+    
+    def test_account_identifier_is_stable_across_instances(self):
+        """
+        What it does: Creates two managers with the same refresh token.
+        Purpose: Identifier must be deterministic (hash-based, not hash()).
+        """
+        m1 = KiroAuthManager(refresh_token="stable-token")
+        m2 = KiroAuthManager(refresh_token="stable-token")
+        
+        assert m1.account_identifier == m2.account_identifier
+    
+    def test_account_identifier_creds_file_takes_priority(self, tmp_path):
+        """
+        What it does: Creates manager with both creds_file and refresh_token.
+        Purpose: Explicit file source must win (matches AccountManager wiring).
+        """
+        creds = tmp_path / "creds.json"
+        creds.write_text(json.dumps({
+            "accessToken": "at", "refreshToken": "rt",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+        }))
+        
+        manager = KiroAuthManager(creds_file=str(creds), refresh_token="also-present")
+        
+        assert manager.account_identifier == str(creds)
+
+
+# =============================================================================
 # Tests for AuthType enum
 # =============================================================================
 
