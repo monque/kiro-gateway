@@ -25,6 +25,7 @@ from kiro.streaming_anthropic import (
     stream_with_first_token_retry_anthropic,
 )
 from kiro.streaming_core import KiroEvent, StreamResult, KiroRefusalError
+from kiro.usage_ledger import read_ledger
 
 
 # ==================================================================================================
@@ -43,6 +44,8 @@ def mock_model_cache():
 def mock_auth_manager():
     """Mock for KiroAuthManager."""
     manager = MagicMock()
+    # Usage ledger serializes this into JSON; must be a plain string
+    manager.account_identifier = "/tmp/test-creds.json"
     return manager
 
 
@@ -1804,3 +1807,399 @@ class TestStreamingAnthropicRefusal:
 def exc_info_raises_no_message_delta(chunks):
     """Helper: verify no message_delta events present (stream failed, not completed)."""
     return not any("message_delta" in c for c in chunks)
+
+
+# ==================================================================================================
+# Tests for usage ledger recording
+# ==================================================================================================
+
+class TestStreamingAnthropicUsageLedger:
+    """Tests for usage ledger integration in the Anthropic streaming path."""
+    
+    @pytest.mark.asyncio
+    async def test_streaming_request_records_ledger_entry(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Completes a streaming request and reads the ledger.
+        Goal: Verify one entry with api=anthropic, streaming=True and the
+        subtraction token source.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            yield KiroEvent(type="context_usage", context_usage_percentage=5.0)
+        
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                async for event in stream_kiro_to_anthropic(
+                    mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager
+                ):
+                    pass
+        
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        
+        record = records[0]
+        assert record["api"] == "anthropic"
+        assert record["streaming"] is True
+        assert record["model"] == "claude-sonnet-4.5"
+        assert record["account"] == "/tmp/test-creds.json"
+        assert record["input_token_source"] == "subtraction"
+        assert record["stop_reason"] == "end_turn"
+        assert record["output_tokens"] > 0
+        assert record["total_tokens"] == record["input_tokens"] + record["output_tokens"]
+    
+    @pytest.mark.asyncio
+    async def test_streaming_without_context_usage_uses_estimated_source(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Completes a stream without context_usage events.
+        Goal: Ledger entry must keep the estimated token source.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hi")
+        
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                async for event in stream_kiro_to_anthropic(
+                    mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager,
+                    request_messages=[{"role": "user", "content": "Hi"}]
+                ):
+                    pass
+        
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        assert records[0]["input_token_source"] == "estimated"
+    
+    @pytest.mark.asyncio
+    async def test_streaming_records_upstream_cache_fields(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Sends a usage event with cache token fields.
+        Goal: Cache fields must appear in the ledger entry.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            yield KiroEvent(type="usage", usage={
+                "cacheReadInputTokens": 42,
+                "cacheCreationInputTokens": 7,
+            })
+        
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                async for event in stream_kiro_to_anthropic(
+                    mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager
+                ):
+                    pass
+        
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        assert records[0]["cache_read_input_tokens"] == 42
+        assert records[0]["cache_creation_input_tokens"] == 7
+    
+    @pytest.mark.asyncio
+    async def test_non_streaming_collect_records_streaming_false(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Completes a non-streaming request via collect_anthropic_response.
+        Goal: Ledger entry must be marked streaming=False.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        mock_result = StreamResult(
+            content="Hello, world!",
+            thinking_content="",
+            tool_calls=[],
+            usage=None,
+            context_usage_percentage=5.0
+        )
+        
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=mock_result):
+            result = await collect_anthropic_response(
+                mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager
+            )
+        
+        assert result["usage"]["input_tokens"] > 0
+        
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        assert records[0]["api"] == "anthropic"
+        assert records[0]["streaming"] is False
+        assert records[0]["input_token_source"] == "subtraction"
+    
+    @pytest.mark.asyncio
+    async def test_disabled_ledger_records_nothing(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Completes a stream with USAGE_LEDGER_ENABLED=False.
+        Goal: No ledger file must be created.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", False)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+        
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                async for event in stream_kiro_to_anthropic(
+                    mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager
+                ):
+                    pass
+        
+        assert not ledger.exists()
+
+    @pytest.mark.asyncio
+    async def test_streaming_records_credit_metering(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Streams a metering event and reads the ledger.
+        Goal: Credits, session ID and upstream model must be recorded.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            yield KiroEvent(type="context_usage", context_usage_percentage=2.5)
+            yield KiroEvent(
+                type="metering",
+                metering={"unit": "credit", "unit_plural": "credits", "credits": 0.003},
+            )
+
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                events = []
+                async for event in stream_kiro_to_anthropic(
+                    mock_response, "claude-opus-5.5", mock_model_cache, mock_auth_manager,
+                    conversation_id="conv-anth-1",
+                    upstream_model="claude-opus-5.5",
+                ):
+                    events.append(event)
+
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        record = records[0]
+        assert record["credits"]["used"] == 0.003
+        assert record["credits"]["events"] == 1
+        assert record["conversation_id"] == "conv-anth-1"
+        assert record["upstream_model"] == "claude-opus-5.5"
+        assert record["context_usage_percentage"] == 2.5
+        assert record["status"] == "completed"
+
+        message_delta = next(event for event in events if "message_delta" in event)
+        assert '"credits_used": 0.003' in message_delta
+
+    @pytest.mark.asyncio
+    async def test_streaming_sums_multiple_metering_events(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Streams two metering events.
+        Goal: All metering frames must contribute to the recorded total.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="metering", metering={"unit": "credit", "credits": 0.1})
+            yield KiroEvent(type="metering", metering={"unit": "credit", "credits": 0.2})
+
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                async for _ in stream_kiro_to_anthropic(
+                    mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager
+                ):
+                    pass
+
+        record = read_ledger(ledger)[0]
+        assert record["credits"]["used"] == pytest.approx(0.3)
+        assert record["credits"]["events"] == 2
+
+    @pytest.mark.asyncio
+    async def test_streaming_without_metering_omits_credits(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Streams without any metering event.
+        Goal: No credits block must be written.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                async for _ in stream_kiro_to_anthropic(
+                    mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager
+                ):
+                    pass
+
+        record = read_ledger(ledger)[0]
+        assert "credits" not in record
+        assert "credits_used" not in record
+
+    @pytest.mark.asyncio
+    async def test_streaming_refusal_records_partial_credits(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Streams metering followed by an upstream refusal.
+        Goal: Refused requests must be visible with their partial credits.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="partial")
+            yield KiroEvent(
+                type="metering",
+                metering={"unit": "credit", "unit_plural": "credits", "credits": 0.006},
+            )
+            yield KiroEvent(
+                type="refusal",
+                refusal={"refusalCategory": "CYBER", "stopReason": "CONTENT_FILTERED"},
+            )
+
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                with pytest.raises(KiroRefusalError):
+                    async for _ in stream_kiro_to_anthropic(
+                        mock_response, "claude-opus-5.5", mock_model_cache, mock_auth_manager,
+                        conversation_id="conv-refused-anth",
+                    ):
+                        pass
+
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        record = records[0]
+        assert record["status"] == "refused"
+        assert record["stop_reason"] == "refusal"
+        assert record["credits"]["used"] == 0.006
+        assert record["conversation_id"] == "conv-refused-anth"
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_records_credits_from_stream_result(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Collects a non-streaming result with metering data.
+        Goal: Non-streaming ledger entries must include credits.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+
+        mock_result = StreamResult(
+            content="Hello",
+            context_usage_percentage=1.0,
+            credits_used=0.004,
+            metering_events=[{"unit": "credit", "credits": 0.004}],
+        )
+
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=mock_result):
+            result = await collect_anthropic_response(
+                mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager,
+                conversation_id="conv-nonstream",
+                upstream_model="claude-sonnet-4.5",
+            )
+
+        assert result["usage"]["credits_used"] == 0.004
+        record = read_ledger(ledger)[0]
+        assert record["credits"]["used"] == 0.004
+        assert record["conversation_id"] == "conv-nonstream"
+        assert record["streaming"] is False
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_refusal_records_partial_result(
+        self, monkeypatch, tmp_path, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Collects a stream that refuses after partial metering.
+        Goal: The partial result attached to KiroRefusalError must be logged.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+
+        partial = StreamResult(
+            content="partial",
+            context_usage_percentage=1.0,
+            credits_used=0.005,
+            metering_events=[{"unit": "credit", "credits": 0.005}],
+        )
+        error = KiroRefusalError(category="CYBER", partial_result=partial)
+
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', side_effect=error):
+            with pytest.raises(KiroRefusalError):
+                await collect_anthropic_response(
+                    mock_response, "claude-opus-5.5", mock_model_cache, mock_auth_manager,
+                    conversation_id="conv-refused-nonstream",
+                )
+
+        record = read_ledger(ledger)[0]
+        assert record["status"] == "refused"
+        assert record["credits"]["used"] == 0.005
+        assert record["conversation_id"] == "conv-refused-nonstream"
+
+
+class TestStreamingAnthropicErrorLedger:
+    """Tests for recording failed Anthropic streams."""
+
+    @pytest.mark.asyncio
+    async def test_stream_error_records_partial_credits(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Fails the stream after content and metering.
+        Goal: Partial consumption must be visible even when the request fails.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="partial")
+            yield KiroEvent(
+                type="metering",
+                metering={"unit": "credit", "unit_plural": "credits", "credits": 0.008},
+            )
+            raise RuntimeError("upstream broke")
+
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                with patch('kiro.streaming_anthropic.record_usage') as mock_record:
+                    with pytest.raises(RuntimeError, match="upstream broke"):
+                        async for _ in stream_kiro_to_anthropic(
+                            mock_response, "claude-opus-5.5", mock_model_cache, mock_auth_manager,
+                            conversation_id="conv-error-anth",
+                        ):
+                            pass
+
+        assert mock_record.call_count == 1
+        kwargs = mock_record.call_args.kwargs
+        assert kwargs["status"] == "error"
+        assert kwargs["credits_used"] == 0.008
+        assert kwargs["conversation_id"] == "conv-error-anth"

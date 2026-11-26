@@ -27,7 +27,7 @@ and other common utilities.
 import hashlib
 import json
 import uuid
-from typing import TYPE_CHECKING, List, Dict, Any
+from typing import TYPE_CHECKING, List, Dict, Any, Optional
 
 from loguru import logger
 
@@ -89,6 +89,31 @@ def get_kiro_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
     }
 
 
+def extract_upstream_model(kiro_payload: Dict[str, Any]) -> Optional[str]:
+    """
+    Extract the model ID that will actually be sent to Kiro.
+
+    The payload keeps the resolved/normalized model in
+    ``conversationState.currentMessage.userInputMessage.modelId``. Recording
+    it in the usage ledger makes it possible to tell which upstream model a
+    client-facing alias (e.g. ``claude-haiku-5-5``) was mapped to.
+
+    Args:
+        kiro_payload: Payload built by a converter
+
+    Returns:
+        Resolved model ID, or None if the payload shape is unexpected
+    """
+    try:
+        model_id = (
+            kiro_payload["conversationState"]["currentMessage"]
+            ["userInputMessage"]["modelId"]
+        )
+    except (KeyError, TypeError):
+        return None
+    return str(model_id) if model_id else None
+
+
 def generate_completion_id() -> str:
     """
     Generates a unique ID for chat completion.
@@ -101,46 +126,64 @@ def generate_completion_id() -> str:
 
 def generate_conversation_id(messages: List[Dict[str, Any]] = None) -> str:
     """
-    Generates a stable conversation ID based on message history.
-    
-    For truncation recovery, we need a stable ID that persists across requests
-    in the same conversation. This is generated from a hash of key messages.
-    
-    If no messages provided, falls back to random UUID (for backward compatibility).
-    
+    Generates a stable conversation ID based on the conversation prefix.
+
+    The ID must stay the same across turns of one conversation so that
+    truncation recovery and usage-ledger grouping can follow the session.
+    It is therefore derived from the first few messages only: later turns
+    append new messages, but the prefix remains unchanged.
+
+    If no messages are provided, falls back to a random UUID for backward
+    compatibility.
+
     Args:
         messages: List of messages in the conversation (optional)
-    
+
     Returns:
         Stable conversation ID (16-char hex) or random UUID
-    
+
     Example:
-        >>> messages = [
-        ...     {"role": "user", "content": "Hello"},
-        ...     {"role": "assistant", "content": "Hi there!"}
+        >>> first_turn = [{"role": "user", "content": "Hello"}]
+        >>> later_turn = first_turn + [
+        ...     {"role": "assistant", "content": "Hi"},
+        ...     {"role": "user", "content": "More"},
         ... ]
-        >>> conv_id = generate_conversation_id(messages)
-        >>> # Same messages will always produce same ID
+        >>> generate_conversation_id(first_turn) == generate_conversation_id(later_turn)
+        True
     """
     if not messages:
         # Fallback to random UUID for backward compatibility
         return str(uuid.uuid4())
-    
-    # Use first 3 messages + last message for stability
-    # This ensures the ID stays the same as conversation grows,
-    # but changes if the conversation history is different
-    if len(messages) <= 3:
-        key_messages = messages
-    else:
-        key_messages = messages[:3] + [messages[-1]]
-    
-    # Extract role and first 100 chars of content for hashing
-    # This makes the hash stable even if content has minor formatting differences
+
+    # Hash only the stable prefix: leading system messages plus the first
+    # user message. Later turns append messages, so anything beyond that
+    # would make the ID change on every turn and defeat session grouping.
+    key_messages: List[Dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "unknown")
+        if role == "system":
+            key_messages.append(msg)
+            continue
+        if role == "user":
+            key_messages.append(msg)
+            break
+        # Conversation starts with something else (assistant/tool): anchor
+        # on the very first message instead.
+        if not key_messages:
+            key_messages.append(msg)
+            break
+
+    if not key_messages:
+        key_messages = messages[:1]
+
+    # Extract role and first 100 chars of content for hashing.
+    # This makes the hash stable even if content has minor formatting
+    # differences after the first 100 characters.
     simplified_messages = []
     for msg in key_messages:
         role = msg.get("role", "unknown")
         content = msg.get("content", "")
-        
+
         # Handle different content formats (string, list, dict)
         if isinstance(content, str):
             content_str = content[:100]
@@ -149,16 +192,16 @@ def generate_conversation_id(messages: List[Dict[str, Any]] = None) -> str:
             content_str = json.dumps(content, sort_keys=True)[:100]
         else:
             content_str = str(content)[:100]
-        
+
         simplified_messages.append({
             "role": role,
             "content": content_str
         })
-    
+
     # Generate stable hash
     content_json = json.dumps(simplified_messages, sort_keys=True)
     hash_digest = hashlib.sha256(content_json.encode()).hexdigest()
-    
+
     # Return first 16 chars for readability (still 64 bits of entropy)
     return hash_digest[:16]
 

@@ -27,6 +27,7 @@ from kiro.streaming_core import (
     parse_kiro_stream,
     collect_stream_to_result,
     calculate_tokens_from_context_usage,
+    extract_credit_metering,
     stream_with_first_token_retry,
     _process_chunk,
 )
@@ -771,6 +772,8 @@ class TestCollectStreamToResult:
         
         print(f"Collected usage: {result.usage}")
         assert result.usage == {"credits": 0.002}
+        assert result.credits_used == 0.002
+        assert result.metering_events[0]["credits"] == 0.002
         print("✓ Usage collected correctly")
     
     @pytest.mark.asyncio
@@ -2075,3 +2078,151 @@ class TestStreamWithFirstTokenRetryCore:
         assert make_request_call_count == 1
         assert len(chunks) == 1
         print("✓ make_request called immediately when initial_response is None")
+
+class TestCreditMetering:
+    """Tests for credit metering extraction and aggregation."""
+
+    def test_extract_credit_metering_from_metering_event(self):
+        """
+        What it does: Extracts a normalized metering event.
+        Purpose: The dedicated metering event is the primary upstream shape.
+        """
+        event = KiroEvent(
+            type="metering",
+            metering={"unit": "credit", "unit_plural": "credits", "credits": 0.25},
+        )
+
+        metering = extract_credit_metering(event)
+        assert metering == {"unit": "credit", "unit_plural": "credits", "credits": 0.25}
+
+    def test_extract_credit_metering_from_legacy_usage_event(self):
+        """
+        What it does: Extracts credits from a legacy usage dict.
+        Purpose: Backward compatibility with older event shapes.
+        """
+        event = KiroEvent(type="usage", usage={"credits": "0.5"})
+
+        metering = extract_credit_metering(event)
+        assert metering["credits"] == 0.5
+        assert metering["unit"] == "credit"
+
+    def test_extract_credit_metering_from_numeric_legacy_usage(self):
+        """
+        What it does: Extracts credits from a numeric legacy usage event.
+        Purpose: Older upstreams sent {"usage": 0.001} directly.
+        """
+        metering = extract_credit_metering(KiroEvent(type="usage", usage=0.001))
+        assert metering["credits"] == 0.001
+        assert metering["unit"] == "credit"
+
+    def test_extract_credit_metering_ignores_cache_usage(self):
+        """
+        What it does: Ignores a usage dict that has no credits field.
+        Purpose: Cache token events must not be mistaken for credits.
+        """
+        event = KiroEvent(type="usage", usage={"cacheReadInputTokens": 10})
+        assert extract_credit_metering(event) is None
+
+    def test_extract_credit_metering_ignores_boolean_usage(self):
+        """
+        What it does: Rejects a boolean legacy usage value.
+        Purpose: bool is a subclass of int but is not a credit amount.
+        """
+        assert extract_credit_metering(KiroEvent(type="usage", usage=True)) is None
+
+    def test_extract_credit_metering_ignores_invalid_or_negative_values(self):
+        """
+        What it does: Rejects non-numeric and negative credit values.
+        Purpose: Malformed upstream data must not corrupt accounting.
+        """
+        assert extract_credit_metering(KiroEvent(type="usage", usage={"credits": "bad"})) is None
+        assert extract_credit_metering(KiroEvent(type="usage", usage={"credits": -1})) is None
+
+    def test_stream_result_add_metering_sums_and_keeps_events(self):
+        """
+        What it does: Aggregates two metering events into a StreamResult.
+        Purpose: Total credits and per-event history must both be available.
+        """
+        result = StreamResult()
+        result.add_metering({"unit": "credit", "credits": 0.1})
+        result.add_metering({"unit": "credit", "credits": 0.2})
+
+        assert result.credits_used == pytest.approx(0.3)
+        assert len(result.metering_events) == 2
+
+    def test_stream_result_add_metering_ignores_missing_credits(self):
+        """
+        What it does: Adds a metering event without a credits field.
+        Purpose: Defensive handling of incomplete upstream payloads.
+        """
+        result = StreamResult()
+        result.add_metering({"unit": "credit"})
+
+        assert result.credits_used == 0.0
+        assert result.metering_events == []
+
+    @pytest.mark.asyncio
+    async def test_collect_stream_to_result_accumulates_metering(self, mock_response, mock_parser):
+        """
+        What it does: Collects two metering events from one stream.
+        Purpose: Non-streaming collection must preserve credit totals.
+        """
+        mock_parser.feed.return_value = [
+            {"type": "content", "data": "text"},
+            {"type": "metering", "data": {"unit": "credit", "credits": 0.1}},
+            {"type": "metering", "data": {"unit": "credit", "credits": 0.2}},
+        ]
+        mock_parser.get_tool_calls.return_value = []
+
+        async def mock_aiter_bytes():
+            yield b'chunk1'
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        with patch('kiro.streaming_core.AwsEventStreamParser', return_value=mock_parser):
+            with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+                with patch('kiro.streaming_core.parse_bracket_tool_calls', return_value=[]):
+                    result = await collect_stream_to_result(mock_response, first_token_timeout=30)
+
+        assert result.credits_used == pytest.approx(0.3)
+        assert len(result.metering_events) == 2
+
+    @pytest.mark.asyncio
+    async def test_collect_stream_to_result_attaches_partial_result_on_refusal(
+        self, mock_response, mock_parser
+    ):
+        """
+        What it does: Raises a refusal after collecting content and credits.
+        Purpose: Callers need the partial result to record consumption.
+        """
+        mock_parser.feed.side_effect = [
+            [
+                {"type": "content", "data": "Partial"},
+                {"type": "metering", "data": {"unit": "credit", "credits": 0.004}},
+            ],
+            [{
+                "type": "stop_details",
+                "data": {
+                    "stopReason": "CONTENT_FILTERED",
+                    "refusalCategory": "CYBER",
+                    "refusalExplanation": "Refused.",
+                },
+            }],
+            [],
+        ]
+
+        async def mock_aiter_bytes():
+            yield b'chunk1'
+            yield b'chunk2'
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        with patch('kiro.streaming_core.AwsEventStreamParser', return_value=mock_parser):
+            with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+                with pytest.raises(KiroRefusalError) as exc_info:
+                    await collect_stream_to_result(mock_response, first_token_timeout=30)
+
+        partial = exc_info.value.partial_result
+        assert partial is not None
+        assert partial.content == "Partial"
+        assert partial.credits_used == 0.004

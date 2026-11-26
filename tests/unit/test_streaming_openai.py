@@ -25,6 +25,7 @@ from kiro.streaming_openai import (
     KiroRefusalError,
 )
 from kiro.streaming_core import KiroEvent
+from kiro.usage_ledger import read_ledger
 
 
 # ==================================================================================================
@@ -43,6 +44,8 @@ def mock_model_cache():
 def mock_auth_manager():
     """Mock for KiroAuthManager."""
     manager = MagicMock()
+    # Usage ledger serializes this into JSON; must be a plain string
+    manager.account_identifier = "/tmp/test-creds.json"
     return manager
 
 
@@ -1323,23 +1326,23 @@ class TestStreamingOpenaiBracketToolCalls:
 # ==================================================================================================
 
 class TestStreamingOpenaiMeteringData:
-    """Tests for metering data handling."""
-    
+    """Tests for credit metering data handling."""
+
     @pytest.mark.asyncio
     async def test_includes_credits_used_in_usage(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
         """
         What it does: Includes credits_used in usage when metering data present.
-        Goal: Verify metering data is included.
+        Goal: Verify metering data affects the client-facing usage chunk.
         """
-        print("Setup: Mock stream with metering data...")
-        
         async def mock_parse_kiro_stream(*args, **kwargs):
             yield KiroEvent(type="content", content="Hello")
-            yield KiroEvent(type="usage", usage={"credits": 0.001})
-        
-        print("Action: Streaming to OpenAI format...")
+            yield KiroEvent(
+                type="metering",
+                metering={"unit": "credit", "unit_plural": "credits", "credits": 0.001},
+            )
+
         chunks = []
-        
+
         with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
             with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
                 async for chunk in stream_kiro_to_openai(
@@ -1347,13 +1350,140 @@ class TestStreamingOpenaiMeteringData:
                     mock_model_cache, mock_auth_manager
                 ):
                     chunks.append(chunk)
-        
-        print(f"Received {len(chunks)} chunks")
-        
-        # Final chunk should have credits_used
-        final_chunk = chunks[-2]  # Before [DONE]
-        assert '"credits_used"' in final_chunk
-        print("✓ credits_used included in usage")
+
+        final_chunk = json.loads(chunks[-2][len("data: "):].strip())
+        assert final_chunk["usage"]["credits_used"] == 0.001
+
+    @pytest.mark.asyncio
+    async def test_metering_event_writes_detailed_ledger_record(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Records credits and session context in the ledger.
+        Goal: Later analysis must be able to attribute credit consumption.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            yield KiroEvent(type="context_usage", context_usage_percentage=1.25)
+            yield KiroEvent(
+                type="metering",
+                metering={"unit": "credit", "unit_plural": "credits", "credits": 0.002},
+            )
+
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                with patch('kiro.streaming_openai.record_usage') as mock_record:
+                    async for _ in stream_kiro_to_openai(
+                        mock_http_client, mock_response, "claude-sonnet-4",
+                        mock_model_cache, mock_auth_manager,
+                        conversation_id="conv-1",
+                        upstream_model="claude-sonnet-4.6",
+                    ):
+                        pass
+
+        assert mock_record.call_count == 1
+        kwargs = mock_record.call_args.kwargs
+        assert kwargs["conversation_id"] == "conv-1"
+        assert kwargs["upstream_model"] == "claude-sonnet-4.6"
+        assert kwargs["credits_used"] == 0.002
+        assert kwargs["credits_unit"] == "credit"
+        assert kwargs["credits_events"] == 1
+        assert kwargs["credits_breakdown"][0]["credits"] == 0.002
+        assert kwargs["context_usage_percentage"] == 1.25
+        assert kwargs["context_window"] == 200000
+        assert kwargs["status"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_multiple_metering_events_are_summed(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Sums multiple metering events.
+        Goal: Split metering frames must not undercount credits.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="metering", metering={"unit": "credit", "credits": 0.1})
+            yield KiroEvent(type="metering", metering={"unit": "credit", "credits": 0.2})
+
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                with patch('kiro.streaming_openai.record_usage') as mock_record:
+                    chunks = []
+                    async for chunk in stream_kiro_to_openai(
+                        mock_http_client, mock_response, "claude-sonnet-4",
+                        mock_model_cache, mock_auth_manager
+                    ):
+                        chunks.append(chunk)
+
+        final_chunk = json.loads(chunks[-2][len("data: "):].strip())
+        assert final_chunk["usage"]["credits_used"] == pytest.approx(0.3)
+        assert mock_record.call_args.kwargs["credits_used"] == pytest.approx(0.3)
+        assert mock_record.call_args.kwargs["credits_events"] == 2
+
+    @pytest.mark.asyncio
+    async def test_missing_metering_omits_credits(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Omits credits when no metering event was received.
+        Goal: Absence of metering must not be reported as zero credits.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            yield KiroEvent(type="context_usage", context_usage_percentage=1.0)
+
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                with patch('kiro.streaming_openai.record_usage') as mock_record:
+                    chunks = []
+                    async for chunk in stream_kiro_to_openai(
+                        mock_http_client, mock_response, "claude-sonnet-4",
+                        mock_model_cache, mock_auth_manager
+                    ):
+                        chunks.append(chunk)
+
+        final_chunk = json.loads(chunks[-2][len("data: "):].strip())
+        assert "credits_used" not in final_chunk["usage"]
+        assert mock_record.call_args.kwargs["credits_used"] is None
+        assert mock_record.call_args.kwargs["credits_events"] == 0
+
+    @pytest.mark.asyncio
+    async def test_refusal_records_ledger_with_refused_status(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Records a ledger entry when upstream refuses.
+        Goal: Refused requests can still consume credits and must be visible.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="partial")
+            yield KiroEvent(
+                type="metering",
+                metering={"unit": "credit", "unit_plural": "credits", "credits": 0.004},
+            )
+            yield KiroEvent(
+                type="refusal",
+                refusal={"refusalCategory": "CYBER", "stopReason": "CONTENT_FILTERED"},
+            )
+
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                with patch('kiro.streaming_openai.record_usage') as mock_record:
+                    chunks = []
+                    async for chunk in stream_kiro_to_openai(
+                        mock_http_client, mock_response, "claude-opus-5.5",
+                        mock_model_cache, mock_auth_manager,
+                        conversation_id="conv-refused",
+                    ):
+                        chunks.append(chunk)
+
+        assert mock_record.call_count == 1
+        kwargs = mock_record.call_args.kwargs
+        assert kwargs["status"] == "refused"
+        assert kwargs["stop_reason"] == "refusal"
+        assert kwargs["credits_used"] == 0.004
+        assert kwargs["conversation_id"] == "conv-refused"
+        assert any("upstream_refusal" in chunk for chunk in chunks)
 
 
 # ==================================================================================================
@@ -1637,3 +1767,235 @@ class TestStreamingOpenaiRefusal:
         payload = json.loads(chunks[0][len("data:"):].strip())
         assert payload["error"]["code"] == "UNKNOWN"
         print("✓ Missing category defaults to UNKNOWN")
+
+# ==================================================================================================
+# Tests for usage ledger recording
+# ==================================================================================================
+
+class TestStreamingOpenaiUsageLedger:
+    """Tests for usage ledger integration in the OpenAI streaming path."""
+    
+    @pytest.mark.asyncio
+    async def test_streaming_request_records_ledger_entry(
+        self, monkeypatch, tmp_path, mock_http_client, mock_response,
+        mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Completes a streaming request and reads the ledger.
+        Goal: Verify one entry with api=openai, streaming=True and correct
+        token source is appended.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            yield KiroEvent(type="context_usage", context_usage_percentage=5.0)
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                async for chunk in stream_kiro_to_openai(
+                    mock_http_client, mock_response, "claude-sonnet-4.5",
+                    mock_model_cache, mock_auth_manager
+                ):
+                    pass
+        
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        
+        record = records[0]
+        assert record["api"] == "openai"
+        assert record["streaming"] is True
+        assert record["model"] == "claude-sonnet-4.5"
+        assert record["account"] == "/tmp/test-creds.json"
+        assert record["input_token_source"] == "subtraction"
+        assert record["stop_reason"] == "stop"
+        assert record["output_tokens"] > 0
+        assert record["total_tokens"] == record["input_tokens"] + record["output_tokens"]
+    
+    @pytest.mark.asyncio
+    async def test_streaming_without_context_usage_uses_tiktoken_source(
+        self, monkeypatch, tmp_path, mock_http_client, mock_response,
+        mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Completes a stream without context_usage events.
+        Goal: Ledger entry must fall back to the tiktoken token source.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hi")
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                async for chunk in stream_kiro_to_openai(
+                    mock_http_client, mock_response, "claude-sonnet-4.5",
+                    mock_model_cache, mock_auth_manager,
+                    request_messages=[{"role": "user", "content": "Hi"}]
+                ):
+                    pass
+        
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        assert records[0]["input_token_source"] == "tiktoken"
+    
+    @pytest.mark.asyncio
+    async def test_non_streaming_collect_records_streaming_false(
+        self, monkeypatch, tmp_path, mock_http_client, mock_response,
+        mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Completes a non-streaming request via collect_stream_response.
+        Goal: Ledger entry must be marked streaming=False.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            yield KiroEvent(type="context_usage", context_usage_percentage=5.0)
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                result = await collect_stream_response(
+                    mock_http_client, mock_response, "claude-sonnet-4.5",
+                    mock_model_cache, mock_auth_manager
+                )
+        
+        assert result["usage"]["total_tokens"] > 0
+        
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        assert records[0]["api"] == "openai"
+        assert records[0]["streaming"] is False
+    
+    @pytest.mark.asyncio
+    async def test_disabled_ledger_records_nothing(
+        self, monkeypatch, tmp_path, mock_http_client, mock_response,
+        mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Completes a stream with USAGE_LEDGER_ENABLED=False.
+        Goal: No ledger file must be created.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", False)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                async for chunk in stream_kiro_to_openai(
+                    mock_http_client, mock_response, "claude-sonnet-4.5",
+                    mock_model_cache, mock_auth_manager
+                ):
+                    pass
+        
+        assert not ledger.exists()
+    
+    @pytest.mark.asyncio
+    async def test_interrupted_stream_records_nothing(
+        self, monkeypatch, tmp_path, mock_http_client, mock_response,
+        mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Breaks out of the stream before completion signals.
+        Goal: Requests that never finish must not produce ledger entries
+        (no tokens were consumed upstream).
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+        
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            raise FirstTokenTimeoutError("interrupted")
+        
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                with pytest.raises(FirstTokenTimeoutError):
+                    async for chunk in stream_kiro_to_openai(
+                        mock_http_client, mock_response, "claude-sonnet-4.5",
+                        mock_model_cache, mock_auth_manager
+                    ):
+                        pass
+        
+        assert not ledger.exists()
+
+
+class TestStreamingOpenaiErrorLedger:
+    """Tests for recording failed OpenAI streams."""
+
+    @pytest.mark.asyncio
+    async def test_stream_error_records_partial_credits(
+        self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Fails the stream after content and metering.
+        Goal: Partial consumption must be visible even when the request fails.
+        """
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="partial")
+            yield KiroEvent(
+                type="metering",
+                metering={"unit": "credit", "unit_plural": "credits", "credits": 0.007},
+            )
+            raise RuntimeError("upstream broke")
+
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                with patch('kiro.streaming_openai.record_usage') as mock_record:
+                    with pytest.raises(RuntimeError, match="upstream broke"):
+                        async for _ in stream_kiro_to_openai(
+                            mock_http_client, mock_response, "claude-opus-5.5",
+                            mock_model_cache, mock_auth_manager,
+                            conversation_id="conv-error",
+                        ):
+                            pass
+
+        assert mock_record.call_count == 1
+        kwargs = mock_record.call_args.kwargs
+        assert kwargs["status"] == "error"
+        assert kwargs["credits_used"] == 0.007
+        assert kwargs["conversation_id"] == "conv-error"
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_ledger_request_id_matches_response(
+        self, monkeypatch, tmp_path, mock_http_client, mock_response,
+        mock_model_cache, mock_auth_manager,
+    ):
+        """
+        What it does: Compares the ledger request_id with the response id.
+        Goal: Non-streaming ledger rows must be correlated with the client
+        response for cross-referencing.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Hello")
+            yield KiroEvent(type="context_usage", context_usage_percentage=1.0)
+            yield KiroEvent(
+                type="metering",
+                metering={"unit": "credit", "unit_plural": "credits", "credits": 0.001},
+            )
+
+        with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                result = await collect_stream_response(
+                    mock_http_client, mock_response, "claude-sonnet-4",
+                    mock_model_cache, mock_auth_manager,
+                )
+
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        assert records[0]["request_id"] == result["id"]
+        assert records[0]["credits"]["used"] == 0.001

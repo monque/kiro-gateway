@@ -68,11 +68,14 @@ class KiroEvent:
     This format is API-agnostic and can be converted to both OpenAI and Anthropic formats.
     
     Attributes:
-        type: Event type (content, thinking, tool_use, usage, context_usage, refusal, error)
+        type: Event type (content, thinking, tool_use, usage, metering,
+            context_usage, refusal, error)
         content: Text content (for content events)
         thinking_content: Thinking/reasoning content (for thinking events)
         tool_use: Tool use data (for tool_use events)
-        usage: Usage/metering data (for usage events)
+        usage: Cache usage data (for usage events)
+        metering: Credit metering data (for metering events):
+            {"unit", "unit_plural", "credits"}
         context_usage_percentage: Context usage percentage (for context_usage events)
         is_first_thinking_chunk: Whether this is the first thinking chunk
         is_last_thinking_chunk: Whether this is the last thinking chunk
@@ -83,6 +86,7 @@ class KiroEvent:
     thinking_content: Optional[str] = None
     tool_use: Optional[Dict[str, Any]] = None
     usage: Optional[Dict[str, Any]] = None
+    metering: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
     is_first_thinking_chunk: bool = False
     is_last_thinking_chunk: bool = False
@@ -98,14 +102,80 @@ class StreamResult:
         content: Full text content
         thinking_content: Full thinking/reasoning content
         tool_calls: List of tool calls
-        usage: Usage information
+        usage: Cache usage information
         context_usage_percentage: Context usage percentage from Kiro API
+        credits_used: Total credits billed upstream (sum of metering events)
+        metering_events: Raw normalized metering events (unit + credits)
     """
     content: str = ""
     thinking_content: str = ""
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
     usage: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
+    credits_used: float = 0.0
+    metering_events: List[Dict[str, Any]] = field(default_factory=list)
+
+    def add_metering(self, metering: Dict[str, Any]) -> None:
+        """
+        Accumulate one upstream credit metering event.
+
+        Args:
+            metering: Normalized metering event
+                ({"unit", "unit_plural", "credits"})
+        """
+        credits = metering.get("credits")
+        if credits is None:
+            return
+        self.credits_used += float(credits)
+        self.metering_events.append(metering)
+
+
+def extract_credit_metering(event: KiroEvent) -> Optional[Dict[str, Any]]:
+    """
+    Extract normalized credit metering from a Kiro event.
+
+    Primary shape is a dedicated ``metering`` event produced from Kiro's
+    meteringEvent. A legacy ``usage`` event carrying a ``{"credits": ...}``
+    payload is also accepted for backward compatibility.
+
+    Args:
+        event: Kiro stream event
+
+    Returns:
+        Normalized metering dictionary ({"unit", "unit_plural", "credits"}),
+        or None when the event has no credit information
+    """
+    if event.type == "metering" and event.metering:
+        return event.metering
+
+    if event.type == "usage":
+        if isinstance(event.usage, dict):
+            credits = event.usage.get("credits")
+            if credits is None:
+                return None
+            unit = event.usage.get("unit") or "credit"
+            unit_plural = event.usage.get("unitPlural")
+        elif isinstance(event.usage, (int, float)) and not isinstance(event.usage, bool):
+            # Legacy shape: {"usage": 0.001} carried credits directly.
+            credits = event.usage
+            unit = "credit"
+            unit_plural = "credits"
+        else:
+            return None
+
+        try:
+            value = float(credits)
+        except (TypeError, ValueError):
+            return None
+        if value < 0:
+            return None
+        return {
+            "unit": unit,
+            "unit_plural": unit_plural,
+            "credits": value,
+        }
+
+    return None
 
 
 class FirstTokenTimeoutError(Exception):
@@ -126,17 +196,21 @@ class KiroRefusalError(Exception):
         category: Refusal category from upstream (e.g. "CYBER")
         explanation: Raw upstream explanation text
         message: User-friendly error message (also used as str())
+        partial_result: Best-effort StreamResult collected before the refusal
+            (used to record partial token/credit consumption in the ledger)
     """
     
     def __init__(
         self,
         category: str = "UNKNOWN",
         explanation: str = "",
-        message: Optional[str] = None
+        message: Optional[str] = None,
+        partial_result: Optional["StreamResult"] = None
     ) -> None:
         self.category = category or "UNKNOWN"
         self.explanation = explanation
         self.message = message or build_refusal_message(self.category, self.explanation)
+        self.partial_result = partial_result
         super().__init__(self.message)
 
 
@@ -331,6 +405,9 @@ async def _process_chunk(
         elif event["type"] == "usage":
             yield KiroEvent(type="usage", usage=event["data"])
         
+        elif event["type"] == "metering":
+            yield KiroEvent(type="metering", metering=event["data"])
+        
         elif event["type"] == "context_usage":
             yield KiroEvent(type="context_usage", context_usage_percentage=event["data"])
         
@@ -372,26 +449,39 @@ async def collect_stream_to_result(
     result = StreamResult()
     full_content_for_bracket_tools = ""
     
-    async for event in parse_kiro_stream(response, first_token_timeout, enable_thinking_parser):
-        if event.type == "content" and event.content:
-            result.content += event.content
-            full_content_for_bracket_tools += event.content
-        elif event.type == "thinking" and event.thinking_content:
-            result.thinking_content += event.thinking_content
-            full_content_for_bracket_tools += event.thinking_content
-        elif event.type == "tool_use" and event.tool_use:
-            result.tool_calls.append(event.tool_use)
-        elif event.type == "usage" and event.usage:
-            result.usage = event.usage
-        elif event.type == "context_usage" and event.context_usage_percentage is not None:
-            result.context_usage_percentage = event.context_usage_percentage
-        elif event.type == "refusal" and event.refusal:
-            # Upstream refused to continue - surface as explicit error
-            # instead of returning an empty (fake-success) response
-            raise KiroRefusalError(
-                category=event.refusal.get("refusalCategory", "UNKNOWN"),
-                explanation=event.refusal.get("refusalExplanation", "")
-            )
+    try:
+        async for event in parse_kiro_stream(response, first_token_timeout, enable_thinking_parser):
+            if event.type == "content" and event.content:
+                result.content += event.content
+                full_content_for_bracket_tools += event.content
+            elif event.type == "thinking" and event.thinking_content:
+                result.thinking_content += event.thinking_content
+                full_content_for_bracket_tools += event.thinking_content
+            elif event.type == "tool_use" and event.tool_use:
+                result.tool_calls.append(event.tool_use)
+            elif event.type == "usage" and event.usage:
+                result.usage = event.usage
+                metering = extract_credit_metering(event)
+                if metering is not None:
+                    result.add_metering(metering)
+            elif event.type == "metering" and event.metering:
+                result.add_metering(event.metering)
+            elif event.type == "context_usage" and event.context_usage_percentage is not None:
+                result.context_usage_percentage = event.context_usage_percentage
+            elif event.type == "refusal" and event.refusal:
+                # Upstream refused to continue - surface as explicit error
+                # instead of returning an empty (fake-success) response.
+                # Attach the partial result so callers can still record the
+                # tokens and credits consumed before the refusal.
+                raise KiroRefusalError(
+                    category=event.refusal.get("refusalCategory", "UNKNOWN"),
+                    explanation=event.refusal.get("refusalExplanation", ""),
+                    partial_result=result,
+                )
+    except KiroRefusalError as e:
+        if e.partial_result is None:
+            e.partial_result = result
+        raise
     
     # Check for bracket-style tool calls in full content
     bracket_tool_calls = parse_bracket_tool_calls(full_content_for_bracket_tools)

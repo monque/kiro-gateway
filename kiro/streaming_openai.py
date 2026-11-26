@@ -30,7 +30,16 @@ Uses streaming_core.py for parsing Kiro stream into unified KiroEvent objects.
 
 import json
 import time
-from typing import TYPE_CHECKING, AsyncGenerator, Callable, Awaitable, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Optional,
+)
 
 import httpx
 from fastapi import HTTPException
@@ -44,6 +53,7 @@ from kiro.config import (
     FAKE_REASONING_HANDLING,
 )
 from kiro.tokenizer import count_tokens, count_message_tokens, count_tools_tokens
+from kiro.usage_ledger import record_usage, API_OPENAI
 
 # Import from streaming_core - reuse shared parsing logic
 from kiro.streaming_core import (
@@ -53,6 +63,7 @@ from kiro.streaming_core import (
     build_refusal_message,
     KiroEvent,
     calculate_tokens_from_context_usage,
+    extract_credit_metering,
     stream_with_first_token_retry as stream_with_first_token_retry_core,
 )
 
@@ -77,6 +88,160 @@ __all__ = [
 ]
 
 
+def _record_openai_ledger(
+    *,
+    auth_manager: "KiroAuthManager",
+    model: str,
+    upstream_model: Optional[str],
+    conversation_id: Optional[str],
+    request_id: str,
+    streaming: bool,
+    status: str,
+    stop_reason: str,
+    input_tokens: int,
+    output_tokens: int,
+    input_token_source: str,
+    thinking_tokens: int,
+    context_usage_percentage: Optional[float],
+    context_window: int,
+    credits_used: float,
+    credits_unit: Optional[str],
+    metering_events: List[Dict[str, Any]],
+    duration_ms: int,
+) -> None:
+    """
+    Write one OpenAI request to the usage ledger.
+
+    Centralizes the ledger field set so completed, refused and failed
+    requests are recorded consistently.
+
+    Args:
+        auth_manager: Authentication manager (for the account identifier)
+        model: Model name reported to the client
+        upstream_model: Model ID sent to Kiro
+        conversation_id: Stable conversation/session identifier
+        request_id: Gateway response ID
+        streaming: Whether the client requested streaming mode
+        status: Outcome ("completed", "refused", "error",
+            "client_disconnected")
+        stop_reason: Final stop/finish reason
+        input_tokens: Prompt token count
+        output_tokens: Completion token count
+        input_token_source: How input tokens were determined
+        thinking_tokens: Visible thinking token estimate
+        context_usage_percentage: Kiro-reported context usage percentage
+        context_window: Model max input tokens
+        credits_used: Upstream metered credits
+        credits_unit: Metering unit reported by upstream
+        metering_events: Normalized metering events
+        duration_ms: Wall-clock request duration in milliseconds
+    """
+    record_usage(
+        api=API_OPENAI,
+        streaming=streaming,
+        model=model,
+        account=auth_manager.account_identifier,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        input_token_source=input_token_source,
+        stop_reason=stop_reason,
+        conversation_id=conversation_id,
+        upstream_model=upstream_model or model,
+        request_id=request_id,
+        status=status,
+        duration_ms=duration_ms,
+        thinking_tokens=thinking_tokens,
+        context_usage_percentage=context_usage_percentage,
+        context_window=context_window,
+        credits_used=credits_used if metering_events else None,
+        credits_unit=credits_unit,
+        credits_events=len(metering_events),
+        credits_breakdown=metering_events or None,
+    )
+
+
+def _record_openai_partial(
+    *,
+    auth_manager: "KiroAuthManager",
+    model: str,
+    upstream_model: Optional[str],
+    conversation_id: Optional[str],
+    request_id: str,
+    streaming: bool,
+    status: str,
+    full_content: str,
+    full_thinking_content: str,
+    request_messages: Optional[list],
+    request_tools: Optional[list],
+    context_usage_percentage: Optional[float],
+    model_cache: "ModelInfoCache",
+    credits_used: float,
+    credits_unit: Optional[str],
+    metering_events: List[Dict[str, Any]],
+    started_at: float,
+) -> None:
+    """
+    Record a refused/failed/disconnected OpenAI request.
+
+    Computes the best available token counts and records whatever credits
+    were metered before the stream ended.
+
+    Args:
+        auth_manager: Authentication manager
+        model: Model name reported to the client
+        upstream_model: Model ID sent to Kiro
+        conversation_id: Stable conversation/session identifier
+        request_id: Gateway response ID
+        streaming: Whether the client requested streaming mode
+        status: Outcome ("refused", "error", "client_disconnected")
+        full_content: Visible content accumulated so far
+        full_thinking_content: Visible thinking content accumulated so far
+        request_messages: Original request messages for fallback counting
+        request_tools: Original request tools for fallback counting
+        context_usage_percentage: Kiro-reported context usage percentage
+        model_cache: Model cache
+        credits_used: Upstream metered credits so far
+        credits_unit: Metering unit
+        metering_events: Normalized metering events
+        started_at: perf_counter() value at request start
+    """
+    output_tokens = count_tokens(full_content + full_thinking_content)
+    thinking_tokens = count_tokens(full_thinking_content)
+    prompt_tokens, _, prompt_source, _ = calculate_tokens_from_context_usage(
+        context_usage_percentage, output_tokens, model_cache, model
+    )
+    if prompt_source == "unknown" and request_messages:
+        prompt_tokens = count_message_tokens(
+            request_messages, apply_claude_correction=False
+        )
+        if request_tools:
+            prompt_tokens += count_tools_tokens(
+                request_tools, apply_claude_correction=False
+            )
+        prompt_source = "tiktoken"
+
+    _record_openai_ledger(
+        auth_manager=auth_manager,
+        model=model,
+        upstream_model=upstream_model,
+        conversation_id=conversation_id,
+        request_id=request_id,
+        streaming=streaming,
+        status=status,
+        stop_reason="refusal" if status == "refused" else status,
+        input_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        input_token_source=prompt_source,
+        thinking_tokens=thinking_tokens,
+        context_usage_percentage=context_usage_percentage,
+        context_window=model_cache.get_max_input_tokens(model),
+        credits_used=credits_used,
+        credits_unit=credits_unit,
+        metering_events=metering_events,
+        duration_ms=int((time.perf_counter() - started_at) * 1000),
+    )
+
+
 async def stream_kiro_to_openai_internal(
     client: httpx.AsyncClient,
     response: httpx.Response,
@@ -86,7 +251,10 @@ async def stream_kiro_to_openai_internal(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[str] = None,
+    upstream_model: Optional[str] = None,
+    request_id: Optional[str] = None,
+    streaming: bool = True
 ) -> AsyncGenerator[str, None]:
     """
     Internal generator for converting Kiro stream to OpenAI format.
@@ -107,7 +275,10 @@ async def stream_kiro_to_openai_internal(
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
         conversation_id: Stable conversation ID for truncation recovery (optional)
-        conversation_id: Stable conversation ID for truncation recovery (optional)
+        upstream_model: Model ID actually sent to Kiro (recorded in usage ledger)
+        request_id: Optional pre-generated response ID (keeps the ledger entry
+            correlated with the response returned to the client)
+        streaming: Whether the client requested streaming mode (recorded in usage ledger)
     
     Yields:
         Strings in SSE format: "data: {...}\\n\\n" or "data: [DONE]\\n\\n"
@@ -122,14 +293,19 @@ async def stream_kiro_to_openai_internal(
         
         data: [DONE]
     """
-    completion_id = generate_completion_id()
+    completion_id = request_id or generate_completion_id()
     created_time = int(time.time())
+    started_at = time.perf_counter()
     first_chunk = True
     
-    metering_data = None
+    credits_used = 0.0
+    credits_unit: Optional[str] = None
+    metering_events: List[Dict[str, Any]] = []
+    cache_usage_seen = False
     context_usage_percentage = None
     full_content = ""
     full_thinking_content = ""  # Accumulated thinking content for non-streaming
+    ledger_recorded = False
     
     streaming_error_occurred = False
     tool_calls_from_stream = []
@@ -270,8 +446,16 @@ async def stream_kiro_to_openai_internal(
                 # Collect tool calls from stream (normal tools, not web_search)
                 tool_calls_from_stream.append(event.tool_use)
             
+            elif (metering := extract_credit_metering(event)) is not None:
+                credits = metering.get("credits")
+                if credits is not None:
+                    credits_used += float(credits)
+                    credits_unit = metering.get("unit") or credits_unit or "credit"
+                    metering_events.append(metering)
+            
             elif event.type == "usage" and event.usage:
-                metering_data = event.usage
+                # Legacy cache-usage event (dict), not credits.
+                cache_usage_seen = True
             
             elif event.type == "context_usage" and event.context_usage_percentage is not None:
                 context_usage_percentage = event.context_usage_percentage
@@ -286,6 +470,31 @@ async def stream_kiro_to_openai_internal(
                 
                 logger.warning(f"Terminating OpenAI stream after upstream refusal: {category}")
                 
+                # Record the refusal: the upstream request happened, so its
+                # tokens (and any metered credits) are real consumption even
+                # though no usable completion is returned.
+                if not ledger_recorded:
+                    _record_openai_partial(
+                        auth_manager=auth_manager,
+                        model=model,
+                        upstream_model=upstream_model,
+                        conversation_id=conversation_id,
+                        request_id=completion_id,
+                        streaming=streaming,
+                        status="refused",
+                        full_content=full_content,
+                        full_thinking_content=full_thinking_content,
+                        request_messages=request_messages,
+                        request_tools=request_tools,
+                        context_usage_percentage=context_usage_percentage,
+                        model_cache=model_cache,
+                        credits_used=credits_used,
+                        credits_unit=credits_unit,
+                        metering_events=metering_events,
+                        started_at=started_at,
+                    )
+                    ledger_recorded = True
+                
                 error_chunk = {
                     "error": {
                         "message": refusal_message,
@@ -298,7 +507,7 @@ async def stream_kiro_to_openai_internal(
                 return
         
         # Track completion signals for truncation detection
-        received_usage = metering_data is not None
+        received_usage = bool(metering_events) or cache_usage_seen
         received_context_usage = context_usage_percentage is not None
         stream_completed_normally = received_usage or received_context_usage
         
@@ -332,6 +541,7 @@ async def stream_kiro_to_openai_internal(
         
         # Count completion_tokens (output) using tiktoken
         completion_tokens = count_tokens(full_content + full_thinking_content)
+        thinking_tokens = count_tokens(full_thinking_content)
         
         # Calculate total_tokens based on context_usage_percentage from Kiro API
         # context_usage shows TOTAL percentage of context usage (input + output)
@@ -431,16 +641,42 @@ async def stream_kiro_to_openai_internal(
             }
         }
         
-        if metering_data:
-            final_chunk["usage"]["credits_used"] = metering_data
+        if metering_events:
+            final_chunk["usage"]["credits_used"] = credits_used
         
         # Log final token values being sent to client
         logger.debug(
             f"[Usage] {model}: "
             f"prompt_tokens={prompt_tokens} ({prompt_source}), "
             f"completion_tokens={completion_tokens} (tiktoken), "
-            f"total_tokens={total_tokens} ({total_source})"
+            f"total_tokens={total_tokens} ({total_source}), "
+            f"credits={credits_used if metering_events else 'n/a'}"
         )
+        
+        # Record consumption in the append-only usage ledger.
+        # Done before yielding the final chunk: tokens are already consumed
+        # upstream even if the client disconnects right after.
+        _record_openai_ledger(
+            auth_manager=auth_manager,
+            model=model,
+            upstream_model=upstream_model,
+            conversation_id=conversation_id,
+            request_id=completion_id,
+            streaming=streaming,
+            status="completed",
+            stop_reason=finish_reason,
+            input_tokens=prompt_tokens,
+            output_tokens=completion_tokens,
+            input_token_source=prompt_source,
+            thinking_tokens=thinking_tokens,
+            context_usage_percentage=context_usage_percentage,
+            context_window=model_cache.get_max_input_tokens(model),
+            credits_used=credits_used,
+            credits_unit=credits_unit,
+            metering_events=metering_events,
+            duration_ms=int((time.perf_counter() - started_at) * 1000),
+        )
+        ledger_recorded = True
         
         yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\n\n"
         yield "data: [DONE]\n\n"
@@ -452,6 +688,26 @@ async def stream_kiro_to_openai_internal(
         # Client disconnected - this is normal, don't log as error
         logger.debug("Client disconnected (GeneratorExit)")
         streaming_error_occurred = True
+        if not ledger_recorded and (metering_events or full_content):
+            _record_openai_partial(
+                auth_manager=auth_manager,
+                model=model,
+                upstream_model=upstream_model,
+                conversation_id=conversation_id,
+                request_id=completion_id,
+                streaming=streaming,
+                status="client_disconnected",
+                full_content=full_content,
+                full_thinking_content=full_thinking_content,
+                request_messages=request_messages,
+                request_tools=request_tools,
+                context_usage_percentage=context_usage_percentage,
+                model_cache=model_cache,
+                credits_used=credits_used,
+                credits_unit=credits_unit,
+                metering_events=metering_events,
+                started_at=started_at,
+            )
     except Exception as e:
         streaming_error_occurred = True
         # Log exception type and message for better diagnostics
@@ -461,6 +717,26 @@ async def stream_kiro_to_openai_internal(
             f"Error during streaming: [{error_type}] {error_msg}",
             exc_info=True
         )
+        if not ledger_recorded and (metering_events or full_content):
+            _record_openai_partial(
+                auth_manager=auth_manager,
+                model=model,
+                upstream_model=upstream_model,
+                conversation_id=conversation_id,
+                request_id=completion_id,
+                streaming=streaming,
+                status="error",
+                full_content=full_content,
+                full_thinking_content=full_thinking_content,
+                request_messages=request_messages,
+                request_tools=request_tools,
+                context_usage_percentage=context_usage_percentage,
+                model_cache=model_cache,
+                credits_used=credits_used,
+                credits_unit=credits_unit,
+                metering_events=metering_events,
+                started_at=started_at,
+            )
         # Propagate error up for proper handling in routes_openai.py
         raise
     finally:
@@ -483,7 +759,11 @@ async def stream_kiro_to_openai(
     model_cache: "ModelInfoCache",
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    conversation_id: Optional[str] = None,
+    upstream_model: Optional[str] = None,
+    request_id: Optional[str] = None,
+    streaming: bool = True
 ) -> AsyncGenerator[str, None]:
     """
     Generator for converting Kiro stream to OpenAI format.
@@ -499,6 +779,10 @@ async def stream_kiro_to_openai(
         auth_manager: Authentication manager
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
+        conversation_id: Stable conversation/session identifier
+        upstream_model: Model ID actually sent to Kiro
+        request_id: Optional pre-generated response ID
+        streaming: Whether the client requested streaming mode (recorded in usage ledger)
     
     Yields:
         Strings in SSE format: "data: {...}\\n\\n" or "data: [DONE]\\n\\n"
@@ -506,7 +790,11 @@ async def stream_kiro_to_openai(
     async for chunk in stream_kiro_to_openai_internal(
         client, response, model, model_cache, auth_manager,
         request_messages=request_messages,
-        request_tools=request_tools
+        request_tools=request_tools,
+        conversation_id=conversation_id,
+        upstream_model=upstream_model,
+        request_id=request_id,
+        streaming=streaming
     ):
         yield chunk
 
@@ -521,7 +809,9 @@ async def stream_with_first_token_retry(
     max_retries: int = FIRST_TOKEN_MAX_RETRIES,
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    conversation_id: Optional[str] = None,
+    upstream_model: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Streaming with automatic retry on first token timeout.
@@ -546,6 +836,8 @@ async def stream_with_first_token_retry(
         first_token_timeout: First token wait timeout (seconds)
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
+        conversation_id: Stable conversation/session identifier
+        upstream_model: Model ID actually sent to Kiro
     
     Yields:
         Strings in SSE format
@@ -586,7 +878,10 @@ async def stream_with_first_token_retry(
             auth_manager,
             first_token_timeout=first_token_timeout,
             request_messages=request_messages,
-            request_tools=request_tools
+            request_tools=request_tools,
+            conversation_id=conversation_id,
+            upstream_model=upstream_model,
+            streaming=True,
         ):
             yield chunk
     
@@ -609,7 +904,9 @@ async def collect_stream_response(
     model_cache: "ModelInfoCache",
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    conversation_id: Optional[str] = None,
+    upstream_model: Optional[str] = None,
 ) -> dict:
     """
     Collect full response from streaming stream.
@@ -625,6 +922,8 @@ async def collect_stream_response(
         auth_manager: Authentication manager
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
+        conversation_id: Stable conversation/session identifier
+        upstream_model: Model ID actually sent to Kiro
     
     Returns:
         Dictionary with full response in OpenAI chat.completion format
@@ -646,7 +945,11 @@ async def collect_stream_response(
         model_cache,
         auth_manager,
         request_messages=request_messages,
-        request_tools=request_tools
+        request_tools=request_tools,
+        conversation_id=conversation_id,
+        upstream_model=upstream_model,
+        request_id=completion_id,
+        streaming=False
     ):
         if not chunk_str.startswith("data:"):
             continue

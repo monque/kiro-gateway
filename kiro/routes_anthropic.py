@@ -52,7 +52,7 @@ from kiro.streaming_anthropic import (
 )
 from kiro.http_client import KiroHttpClient
 from kiro.streaming_core import KiroRefusalError
-from kiro.utils import generate_conversation_id
+from kiro.utils import extract_upstream_model, generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
@@ -62,6 +62,36 @@ try:
     from kiro.debug_logger import debug_logger
 except ImportError:
     debug_logger = None
+
+
+def _generate_conversation_id(request_data: AnthropicMessagesRequest) -> str:
+    """
+    Build a stable conversation ID from the Anthropic request prefix.
+
+    The system prompt and first messages are included so different agents
+    that happen to start with the same user message do not collide.
+
+    Args:
+        request_data: Anthropic Messages request
+
+    Returns:
+        Stable conversation ID
+    """
+    messages = [msg.model_dump() for msg in request_data.messages]
+    system = request_data.system
+    if system:
+        if isinstance(system, str):
+            system_text = system
+        else:
+            system_text = json.dumps(
+                [
+                    block.model_dump() if hasattr(block, "model_dump") else block
+                    for block in system
+                ],
+                sort_keys=True,
+            )
+        messages.insert(0, {"role": "system", "content": system_text})
+    return generate_conversation_id(messages)
 
 
 # --- Security scheme ---
@@ -373,8 +403,8 @@ async def messages(
             model_cache = account.model_cache
             model_resolver = account.model_resolver
             
-            # Generate conversation ID
-            conversation_id = generate_conversation_id()
+            # Generate a stable conversation ID from the conversation prefix
+            conversation_id = _generate_conversation_id(request_data)
             
             # Build payload for Kiro
             # profileArn is required by runtime.kiro.dev for all auth types
@@ -398,6 +428,8 @@ async def messages(
                         }
                     }
                 )
+            
+            upstream_model = extract_upstream_model(kiro_payload)
             
             # Log Kiro payload
             try:
@@ -458,6 +490,8 @@ async def messages(
                                     request_messages=messages_for_tokenizer,
                                     request_tools=tools_for_tokenizer,
                                     request_system=system_for_tokenizer,
+                                    conversation_id=conversation_id,
+                                    upstream_model=upstream_model,
                                 ):
                                     yield chunk
                             except GeneratorExit:
@@ -520,6 +554,8 @@ async def messages(
                                 request_messages=messages_for_tokenizer,
                                 request_tools=tools_for_tokenizer,
                                 request_system=system_for_tokenizer,
+                                conversation_id=conversation_id,
+                                upstream_model=upstream_model,
                             )
                         except KiroRefusalError as e:
                             # Upstream content filter refusal - return explicit
@@ -714,8 +750,8 @@ async def messages(
     # Normal Flow (Path B will be intercepted in streaming, or no web_search)
     # ==============================================================================
     
-    # Generate conversation ID for Kiro API (random UUID, not used for tracking)
-    conversation_id = generate_conversation_id()
+    # Generate a stable conversation ID from the conversation prefix
+    conversation_id = _generate_conversation_id(request_data)
     
     # Build payload for Kiro
     # profileArn is required by runtime.kiro.dev for all auth types
@@ -739,6 +775,8 @@ async def messages(
                 }
             }
         )
+    
+    upstream_model = extract_upstream_model(kiro_payload)
     
     # Log Kiro payload
     try:
@@ -849,6 +887,8 @@ async def messages(
                         request_messages=messages_for_tokenizer,
                         request_tools=tools_for_tokenizer,
                         request_system=system_for_tokenizer,
+                        conversation_id=conversation_id,
+                        upstream_model=upstream_model,
                     ):
                         yield chunk
                 except GeneratorExit:
@@ -912,6 +952,8 @@ async def messages(
                     request_messages=messages_for_tokenizer,
                     request_tools=tools_for_tokenizer,
                     request_system=system_for_tokenizer,
+                    conversation_id=conversation_id,
+                    upstream_model=upstream_model,
                 )
             except KiroRefusalError as e:
                 # Upstream content filter refusal - return explicit

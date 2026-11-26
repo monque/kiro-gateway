@@ -46,11 +46,18 @@ from kiro.streaming_core import (
     KiroRefusalError,
     KiroEvent,
     calculate_tokens_from_context_usage,
+    extract_credit_metering,
     stream_with_first_token_retry,
 )
 from kiro.tokenizer import count_tokens, estimate_request_tokens
 from kiro.parsers import parse_bracket_tool_calls, deduplicate_tool_calls
 from kiro.config import FIRST_TOKEN_TIMEOUT, FIRST_TOKEN_MAX_RETRIES, FAKE_REASONING_HANDLING
+from kiro.usage_ledger import (
+    record_usage,
+    API_ANTHROPIC,
+    SOURCE_ESTIMATED,
+    SOURCE_SUBTRACTION,
+)
 
 if TYPE_CHECKING:
     from kiro.auth import KiroAuthManager
@@ -61,6 +68,159 @@ try:
     from kiro.debug_logger import debug_logger
 except ImportError:
     debug_logger = None
+
+
+def _record_anthropic_ledger(
+    *,
+    auth_manager: "KiroAuthManager",
+    model: str,
+    upstream_model: Optional[str],
+    conversation_id: Optional[str],
+    request_id: str,
+    streaming: bool,
+    status: str,
+    stop_reason: str,
+    input_tokens: int,
+    output_tokens: int,
+    input_token_source: str,
+    thinking_tokens: int,
+    context_usage_percentage: Optional[float],
+    context_window: int,
+    credits_used: float,
+    credits_unit: Optional[str],
+    metering_events: List[Dict[str, Any]],
+    duration_ms: int,
+    extra_usage: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Write one Anthropic request to the usage ledger.
+
+    Centralizes the ledger field set so completed, refused and failed
+    requests are recorded consistently.
+
+    Args:
+        auth_manager: Authentication manager (for the account identifier)
+        model: Model name reported to the client
+        upstream_model: Model ID sent to Kiro
+        conversation_id: Stable conversation/session identifier
+        request_id: Gateway response ID
+        streaming: Whether the client requested streaming mode
+        status: Outcome ("completed", "refused", ...)
+        stop_reason: Final stop reason
+        input_tokens: Prompt token count
+        output_tokens: Completion token count
+        input_token_source: How input tokens were determined
+        thinking_tokens: Visible thinking token estimate
+        context_usage_percentage: Kiro-reported context usage percentage
+        context_window: Model max input tokens
+        credits_used: Upstream metered credits
+        credits_unit: Metering unit reported by upstream
+        metering_events: Normalized metering events
+        duration_ms: Wall-clock request duration in milliseconds
+        extra_usage: Optional cache token fields
+    """
+    record_usage(
+        api=API_ANTHROPIC,
+        streaming=streaming,
+        model=model,
+        account=auth_manager.account_identifier,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        input_token_source=input_token_source,
+        stop_reason=stop_reason,
+        extra_usage=extra_usage,
+        conversation_id=conversation_id,
+        upstream_model=upstream_model or model,
+        request_id=request_id,
+        status=status,
+        duration_ms=duration_ms,
+        thinking_tokens=thinking_tokens,
+        context_usage_percentage=context_usage_percentage,
+        context_window=context_window,
+        credits_used=credits_used if metering_events else None,
+        credits_unit=credits_unit,
+        credits_events=len(metering_events),
+        credits_breakdown=metering_events or None,
+    )
+
+
+def _record_anthropic_partial(
+    *,
+    auth_manager: "KiroAuthManager",
+    model: str,
+    upstream_model: Optional[str],
+    conversation_id: Optional[str],
+    request_id: str,
+    streaming: bool,
+    status: str,
+    full_content: str,
+    full_thinking_content: str,
+    input_tokens: int,
+    input_token_source: str,
+    context_usage_percentage: Optional[float],
+    model_cache: "ModelInfoCache",
+    credits_used: float,
+    credits_unit: Optional[str],
+    metering_events: List[Dict[str, Any]],
+    started_at: float,
+    extra_usage: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Record a refused/failed/disconnected Anthropic request.
+
+    Args:
+        auth_manager: Authentication manager
+        model: Model name reported to the client
+        upstream_model: Model ID sent to Kiro
+        conversation_id: Stable conversation/session identifier
+        request_id: Gateway response ID
+        streaming: Whether the client requested streaming mode
+        status: Outcome ("refused", "error", "client_disconnected")
+        full_content: Visible content accumulated so far
+        full_thinking_content: Visible thinking content accumulated so far
+        input_tokens: Fallback prompt token estimate
+        input_token_source: How the fallback estimate was produced
+        context_usage_percentage: Kiro-reported context usage percentage
+        model_cache: Model cache
+        credits_used: Upstream metered credits so far
+        credits_unit: Metering unit
+        metering_events: Normalized metering events
+        started_at: perf_counter() value at request start
+        extra_usage: Optional cache token fields
+    """
+    output_tokens = count_tokens(full_content + full_thinking_content)
+    thinking_tokens = count_tokens(full_thinking_content)
+    prompt_tokens = input_tokens
+    prompt_source = input_token_source
+    if context_usage_percentage is not None:
+        candidate, _, source, _ = calculate_tokens_from_context_usage(
+            context_usage_percentage, output_tokens, model_cache, model
+        )
+        if source != "unknown":
+            prompt_tokens = candidate
+            prompt_source = source
+
+    _record_anthropic_ledger(
+        auth_manager=auth_manager,
+        model=model,
+        upstream_model=upstream_model,
+        conversation_id=conversation_id,
+        request_id=request_id,
+        streaming=streaming,
+        status=status,
+        stop_reason="refusal" if status == "refused" else status,
+        input_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        input_token_source=prompt_source,
+        thinking_tokens=thinking_tokens,
+        context_usage_percentage=context_usage_percentage,
+        context_window=model_cache.get_max_input_tokens(model),
+        credits_used=credits_used,
+        credits_unit=credits_unit,
+        metering_events=metering_events,
+        duration_ms=int((time.perf_counter() - started_at) * 1000),
+        extra_usage=extra_usage,
+    )
 
 
 def generate_message_id() -> str:
@@ -136,7 +296,8 @@ async def stream_kiro_to_anthropic(
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
     request_system: Optional[Any] = None,
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[str] = None,
+    upstream_model: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Generator for converting Kiro stream to Anthropic SSE format.
@@ -154,6 +315,7 @@ async def stream_kiro_to_anthropic(
         request_tools: Original request tools (for token counting)
         request_system: Original system prompt (for token counting)
         conversation_id: Stable conversation ID for truncation recovery (optional)
+        upstream_model: Model ID actually sent to Kiro (recorded in usage ledger)
     
     Yields:
         Strings in Anthropic SSE format
@@ -165,6 +327,8 @@ async def stream_kiro_to_anthropic(
     message_id = generate_message_id()
     input_tokens = 0
     output_tokens = 0
+    # How input_tokens were determined (recorded in usage ledger)
+    input_token_source = SOURCE_ESTIMATED
     full_content = ""
     full_thinking_content = ""
     
@@ -199,6 +363,13 @@ async def stream_kiro_to_anthropic(
     # Track context usage for token calculation
     context_usage_percentage: Optional[float] = None
     upstream_cache_usage: Dict[str, int] = {}
+
+    # Upstream credit metering (Kiro meteringEvent)
+    credits_used = 0.0
+    credits_unit: Optional[str] = None
+    metering_events: List[Dict[str, Any]] = []
+    ledger_recorded = False
+    started_at = time.perf_counter()
     
     # Track truncated tool calls for recovery
     truncated_tools: List[Dict[str, Any]] = []
@@ -522,6 +693,12 @@ async def stream_kiro_to_anthropic(
             
             elif event.type == "context_usage" and event.context_usage_percentage is not None:
                 context_usage_percentage = event.context_usage_percentage
+            elif (metering := extract_credit_metering(event)) is not None:
+                credits = metering.get("credits")
+                if credits is not None:
+                    credits_used += float(credits)
+                    credits_unit = metering.get("unit") or credits_unit or "credit"
+                    metering_events.append(metering)
             elif event.type == "usage" and event.usage:
                 upstream_cache_usage.update(_extract_cache_usage_fields(event.usage))
             
@@ -543,6 +720,29 @@ async def stream_kiro_to_anthropic(
                         "index": text_block_index
                     })
                     text_block_started = False
+                
+                if not ledger_recorded:
+                    _record_anthropic_partial(
+                        auth_manager=auth_manager,
+                        model=model,
+                        upstream_model=upstream_model,
+                        conversation_id=conversation_id,
+                        request_id=message_id,
+                        streaming=True,
+                        status="refused",
+                        full_content=full_content,
+                        full_thinking_content=full_thinking_content,
+                        input_tokens=input_tokens,
+                        input_token_source=input_token_source,
+                        context_usage_percentage=context_usage_percentage,
+                        model_cache=model_cache,
+                        credits_used=credits_used,
+                        credits_unit=credits_unit,
+                        metering_events=metering_events,
+                        started_at=started_at,
+                        extra_usage=upstream_cache_usage or None,
+                    )
+                    ledger_recorded = True
                 
                 raise KiroRefusalError(
                     category=event.refusal.get("refusalCategory", "UNKNOWN"),
@@ -649,6 +849,7 @@ async def stream_kiro_to_anthropic(
         
         # Calculate output tokens
         output_tokens = count_tokens(full_content + full_thinking_content)
+        thinking_tokens = count_tokens(full_thinking_content)
         
         # Calculate total tokens from context usage if available
         if context_usage_percentage is not None:
@@ -659,6 +860,7 @@ async def stream_kiro_to_anthropic(
             # Only override local estimate when upstream context usage is available
             if prompt_source != "unknown":
                 input_tokens = prompt_tokens
+                input_token_source = SOURCE_SUBTRACTION
         
         # Determine stop reason (truncation has highest priority)
         if content_was_truncated:
@@ -673,7 +875,36 @@ async def stream_kiro_to_anthropic(
             "output_tokens": output_tokens
         }
         usage_payload.update(upstream_cache_usage)
-
+        if metering_events:
+            # Non-standard extension, mirroring OpenAI's credits_used field.
+            usage_payload["credits_used"] = credits_used
+        
+        # Record consumption in the append-only usage ledger.
+        # Done before message_stop: tokens are already consumed upstream
+        # even if the client disconnects right after.
+        _record_anthropic_ledger(
+            auth_manager=auth_manager,
+            model=model,
+            upstream_model=upstream_model,
+            conversation_id=conversation_id,
+            request_id=message_id,
+            streaming=True,
+            status="completed",
+            stop_reason=stop_reason,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            input_token_source=input_token_source,
+            thinking_tokens=thinking_tokens,
+            context_usage_percentage=context_usage_percentage,
+            context_window=model_cache.get_max_input_tokens(model),
+            credits_used=credits_used,
+            credits_unit=credits_unit,
+            metering_events=metering_events,
+            duration_ms=int((time.perf_counter() - started_at) * 1000),
+            extra_usage=upstream_cache_usage or None,
+        )
+        ledger_recorded = True
+        
         yield format_sse_event("message_delta", {
             "type": "message_delta",
             "delta": {
@@ -727,11 +958,53 @@ async def stream_kiro_to_anthropic(
         raise
     except GeneratorExit:
         logger.debug("Client disconnected (GeneratorExit)")
+        if not ledger_recorded and (metering_events or full_content):
+            _record_anthropic_partial(
+                auth_manager=auth_manager,
+                model=model,
+                upstream_model=upstream_model,
+                conversation_id=conversation_id,
+                request_id=message_id,
+                streaming=True,
+                status="client_disconnected",
+                full_content=full_content,
+                full_thinking_content=full_thinking_content,
+                input_tokens=input_tokens,
+                input_token_source=input_token_source,
+                context_usage_percentage=context_usage_percentage,
+                model_cache=model_cache,
+                credits_used=credits_used,
+                credits_unit=credits_unit,
+                metering_events=metering_events,
+                started_at=started_at,
+                extra_usage=upstream_cache_usage or None,
+            )
         raise
     except Exception as e:
         error_type = type(e).__name__
         error_msg = str(e) if str(e) else "(empty message)"
         logger.error(f"Error during Anthropic streaming: [{error_type}] {error_msg}", exc_info=True)
+        if not ledger_recorded and (metering_events or full_content):
+            _record_anthropic_partial(
+                auth_manager=auth_manager,
+                model=model,
+                upstream_model=upstream_model,
+                conversation_id=conversation_id,
+                request_id=message_id,
+                streaming=True,
+                status="error",
+                full_content=full_content,
+                full_thinking_content=full_thinking_content,
+                input_tokens=input_tokens,
+                input_token_source=input_token_source,
+                context_usage_percentage=context_usage_percentage,
+                model_cache=model_cache,
+                credits_used=credits_used,
+                credits_unit=credits_unit,
+                metering_events=metering_events,
+                started_at=started_at,
+                extra_usage=upstream_cache_usage or None,
+            )
         
         # Send error event
         yield format_sse_event("error", {
@@ -756,7 +1029,9 @@ async def collect_anthropic_response(
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    request_system: Optional[Any] = None
+    request_system: Optional[Any] = None,
+    conversation_id: Optional[str] = None,
+    upstream_model: Optional[str] = None,
 ) -> dict:
     """
     Collect full response from Kiro stream in Anthropic format.
@@ -771,6 +1046,8 @@ async def collect_anthropic_response(
         request_messages: Original request messages (for token counting)
         request_tools: Original request tools (for token counting)
         request_system: Original system prompt (for token counting)
+        conversation_id: Stable conversation/session identifier
+        upstream_model: Model ID actually sent to Kiro
     
     Returns:
         Dictionary with full response in Anthropic Messages format
@@ -782,6 +1059,8 @@ async def collect_anthropic_response(
     
     # Non-streaming uses the same full-request estimation as streaming
     input_tokens = 0
+    # How input_tokens were determined (recorded in usage ledger)
+    input_token_source = SOURCE_ESTIMATED
     if request_messages or request_tools or request_system:
         request_token_stats = estimate_request_tokens(
             messages=request_messages or [],
@@ -792,7 +1071,37 @@ async def collect_anthropic_response(
         input_tokens = request_token_stats["total_tokens"]
     
     # Collect stream result
-    result = await collect_stream_to_result(response)
+    started_at = time.perf_counter()
+    try:
+        result = await collect_stream_to_result(response)
+    except KiroRefusalError as e:
+        partial = e.partial_result
+        if partial is not None:
+            _record_anthropic_partial(
+                auth_manager=auth_manager,
+                model=model,
+                upstream_model=upstream_model,
+                conversation_id=conversation_id,
+                request_id=message_id,
+                streaming=False,
+                status="refused",
+                full_content=partial.content,
+                full_thinking_content=partial.thinking_content,
+                input_tokens=input_tokens,
+                input_token_source=input_token_source,
+                context_usage_percentage=partial.context_usage_percentage,
+                model_cache=model_cache,
+                credits_used=partial.credits_used,
+                credits_unit=(
+                    partial.metering_events[0].get("unit")
+                    if partial.metering_events
+                    else None
+                ),
+                metering_events=partial.metering_events,
+                started_at=started_at,
+                extra_usage=_extract_cache_usage_fields(partial.usage) or None,
+            )
+        raise
     upstream_cache_usage = _extract_cache_usage_fields(result.usage)
     
     # Build content blocks
@@ -839,6 +1148,7 @@ async def collect_anthropic_response(
     
     # Calculate output tokens
     output_tokens = count_tokens(result.content + result.thinking_content)
+    thinking_tokens = count_tokens(result.thinking_content)
     
     # Calculate from context usage if available
     if result.context_usage_percentage is not None:
@@ -848,6 +1158,7 @@ async def collect_anthropic_response(
         # Don't override fallback when context_usage=0% (returns source="unknown")
         if prompt_source != "unknown":
             input_tokens = prompt_tokens
+            input_token_source = SOURCE_SUBTRACTION
     
     # Detect content truncation (missing completion signals)
     stream_completed_normally = result.context_usage_percentage is not None
@@ -884,7 +1195,36 @@ async def collect_anthropic_response(
         "output_tokens": output_tokens
     }
     usage_payload.update(upstream_cache_usage)
-
+    if result.metering_events:
+        usage_payload["credits_used"] = result.credits_used
+    
+    # Record consumption in the append-only usage ledger
+    _record_anthropic_ledger(
+        auth_manager=auth_manager,
+        model=model,
+        upstream_model=upstream_model,
+        conversation_id=conversation_id,
+        request_id=message_id,
+        streaming=False,
+        status="completed",
+        stop_reason=stop_reason,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        input_token_source=input_token_source,
+        thinking_tokens=thinking_tokens,
+        context_usage_percentage=result.context_usage_percentage,
+        context_window=model_cache.get_max_input_tokens(model),
+        credits_used=result.credits_used,
+        credits_unit=(
+            result.metering_events[0].get("unit")
+            if result.metering_events
+            else None
+        ),
+        metering_events=result.metering_events,
+        duration_ms=int((time.perf_counter() - started_at) * 1000),
+        extra_usage=upstream_cache_usage or None,
+    )
+    
     return {
         "id": message_id,
         "type": "message",
@@ -907,7 +1247,9 @@ async def stream_with_first_token_retry_anthropic(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    request_system: Optional[Any] = None
+    request_system: Optional[Any] = None,
+    conversation_id: Optional[str] = None,
+    upstream_model: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Streaming with automatic retry on first token timeout for Anthropic API.
@@ -930,6 +1272,8 @@ async def stream_with_first_token_retry_anthropic(
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
         request_system: Original system prompt (for fallback token counting)
+        conversation_id: Stable conversation/session identifier
+        upstream_model: Model ID actually sent to Kiro
     
     Yields:
         Strings in Anthropic SSE format
@@ -968,6 +1312,8 @@ async def stream_with_first_token_retry_anthropic(
             request_messages=request_messages,
             request_tools=request_tools,
             request_system=request_system,
+            conversation_id=conversation_id,
+            upstream_model=upstream_model,
         ):
             yield chunk
     

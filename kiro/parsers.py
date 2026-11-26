@@ -220,7 +220,8 @@ class AwsEventStreamParser:
     - tool_start: Start of tool call (name, toolUseId)
     - tool_input: Continuation of input for tool call
     - tool_stop: End of tool call
-    - usage: Credit consumption information
+    - usage: Cache usage information (legacy)
+    - metering: Credit consumption information (Kiro meteringEvent)
     - context_usage: Context usage percentage
     
     Attributes:
@@ -237,7 +238,12 @@ class AwsEventStreamParser:
         ...         print(event["data"])
     """
     
-    # Patterns for finding JSON events
+    # Patterns for finding JSON events.
+    #
+    # meteringEvent payloads are not guaranteed to start with "usage":
+    #   {"unit":"credit","unitPlural":"credits","usage":2.6e-4}
+    # so they must be matched by their leading "unit" key. The older
+    # '{"usage":' pattern is kept for cache-usage style payloads.
     EVENT_PATTERNS = [
         ('{"content":', 'content'),
         ('{"name":', 'tool_start'),
@@ -245,6 +251,7 @@ class AwsEventStreamParser:
         ('{"stop":', 'tool_stop'),
         ('{"followupPrompt":', 'followup'),
         ('{"usage":', 'usage'),
+        ('{"unit":', 'metering'),
         ('{"contextUsagePercentage":', 'context_usage'),
         ('{"stopDetails":', 'stop_details'),
     ]
@@ -329,6 +336,8 @@ class AwsEventStreamParser:
             return self._process_tool_stop_event(data)
         elif event_type == 'usage':
             return {"type": "usage", "data": data.get('usage', 0)}
+        elif event_type == 'metering':
+            return self._process_metering_event(data)
         elif event_type == 'context_usage':
             return {"type": "context_usage", "data": data.get('contextUsagePercentage', 0)}
         elif event_type == 'stop_details':
@@ -336,6 +345,48 @@ class AwsEventStreamParser:
         
         return None
     
+    def _process_metering_event(self, data: dict) -> Optional[Dict[str, Any]]:
+        """
+        Processes a Kiro credit metering event.
+
+        Kiro reports the credits billed for a request in a metering event
+        whose payload looks like:
+            {"unit": "credit", "unitPlural": "credits", "usage": 0.00026}
+
+        Args:
+            data: Parsed metering event payload
+
+        Returns:
+            Normalized metering event with a numeric ``credits`` field, or
+            None if the payload is not a credit metering event or the value
+            is not a finite number.
+        """
+        unit = str(data.get("unit", "")).strip()
+        if unit.lower() not in ("credit", "credits"):
+            # Not a credit metering event - ignore unknown units rather than
+            # misreporting them as credit consumption.
+            logger.debug(f"Ignoring metering event with unknown unit: {unit!r}")
+            return None
+
+        try:
+            credits = float(data.get("usage", 0))
+        except (TypeError, ValueError):
+            logger.warning(f"Invalid metering usage value: {data.get('usage')!r}")
+            return None
+
+        if credits < 0:
+            logger.warning(f"Negative metering usage value: {credits}")
+            return None
+
+        return {
+            "type": "metering",
+            "data": {
+                "unit": unit,
+                "unit_plural": data.get("unitPlural"),
+                "credits": credits,
+            },
+        }
+
     def _process_content_event(self, data: dict) -> Optional[Dict[str, Any]]:
         """Processes content event."""
         content = data.get('content', '')

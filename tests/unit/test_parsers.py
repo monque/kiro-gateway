@@ -1513,3 +1513,124 @@ class TestTruncationRecoveryIntegration:
         
         print("Checking: Third tool call NOT marked as truncated...")
         assert aws_event_parser.tool_calls[2].get("_truncation_detected") is not True
+
+class TestAwsEventStreamParserMetering:
+    """Tests for Kiro credit meteringEvent parsing."""
+
+    def test_parses_credit_metering_event(self, aws_event_parser):
+        """
+        What it does: Parses a real Kiro meteringEvent payload.
+        Purpose: Credits are the primary billing unit and must not be lost.
+        """
+        print("Setup: Metering payload observed from Kiro...")
+        chunk = b'{"unit":"credit","unitPlural":"credits","usage":2.606248756218909E-4}'
+
+        print("Action: Parsing chunk...")
+        events = aws_event_parser.feed(chunk)
+
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["type"] == "metering"
+        assert events[0]["data"]["unit"] == "credit"
+        assert events[0]["data"]["unit_plural"] == "credits"
+        assert events[0]["data"]["credits"] == 2.606248756218909e-4
+
+    def test_metering_event_with_spaced_json(self, aws_event_parser):
+        """
+        What it does: Parses a metering payload with whitespace after a key.
+        Purpose: JSON serialization is not guaranteed to be compact.
+        """
+        chunk = b'{"unit": "credit", "unitPlural": "credits", "usage": 1.5}'
+        events = aws_event_parser.feed(chunk)
+
+        assert len(events) == 1
+        assert events[0]["type"] == "metering"
+        assert events[0]["data"]["credits"] == 1.5
+
+    def test_parses_multiple_metering_events_in_one_chunk(self, aws_event_parser):
+        """
+        What it does: Parses two metering events from the same chunk.
+        Purpose: A request may produce more than one metering frame.
+        """
+        chunk = (
+            b'{"unit":"credit","usage":0.1}'
+            b'{"unit":"credit","usage":0.2}'
+        )
+        events = aws_event_parser.feed(chunk)
+
+        assert len(events) == 2
+        assert [e["data"]["credits"] for e in events] == [0.1, 0.2]
+
+    def test_ignores_non_credit_metering_unit(self, aws_event_parser):
+        """
+        What it does: Ignores a metering event with a non-credit unit.
+        Purpose: Unknown units must not be misreported as credits.
+        """
+        chunk = b'{"unit":"request","usage":1}'
+        events = aws_event_parser.feed(chunk)
+
+        assert events == []
+
+    def test_ignores_invalid_metering_usage(self, aws_event_parser):
+        """
+        What it does: Ignores a metering event with a non-numeric usage.
+        Purpose: Malformed upstream data must not crash the stream.
+        """
+        chunk = b'{"unit":"credit","usage":"not-a-number"}'
+        events = aws_event_parser.feed(chunk)
+
+        assert events == []
+
+    def test_ignores_negative_metering_usage(self, aws_event_parser):
+        """
+        What it does: Ignores a negative credits value.
+        Purpose: Refunds/errors must not silently reduce consumption.
+        """
+        chunk = b'{"unit":"credit","usage":-1.0}'
+        events = aws_event_parser.feed(chunk)
+
+        assert events == []
+
+    def test_parses_metering_event_split_across_chunks(self, aws_event_parser):
+        """
+        What it does: Parses a metering event split across two chunks.
+        Purpose: AWS event payloads can be fragmented by the transport.
+        """
+        print("Setup: Split the JSON in the middle of the usage value...")
+        first = b'{"unit":"credit","unitPlural":"credits","usage":2.6'
+        second = b'06248756218909E-4}'
+
+        print("Action: Feed first half...")
+        assert aws_event_parser.feed(first) == []
+
+        print("Action: Feed second half...")
+        events = aws_event_parser.feed(second)
+
+        print(f"Result: {events}")
+        assert len(events) == 1
+        assert events[0]["type"] == "metering"
+        assert events[0]["data"]["credits"] == 2.606248756218909e-4
+
+    def test_legacy_usage_event_still_parsed(self, aws_event_parser):
+        """
+        What it does: Keeps parsing legacy {"usage": ...} events.
+        Purpose: Cache-usage style payloads must remain supported.
+        """
+        chunk = b'{"usage":{"cacheReadInputTokens":10}}'
+        events = aws_event_parser.feed(chunk)
+
+        assert len(events) == 1
+        assert events[0]["type"] == "usage"
+        assert events[0]["data"]["cacheReadInputTokens"] == 10
+
+    def test_metering_event_not_confused_with_usage_event(self, aws_event_parser):
+        """
+        What it does: Ensures a metering payload is classified as metering.
+        Purpose: The payload contains a "usage" key, but it must not be
+        parsed as a legacy cache-usage event.
+        """
+        chunk = b'{"unit":"credit","unitPlural":"credits","usage":0.5}'
+        events = aws_event_parser.feed(chunk)
+
+        assert len(events) == 1
+        assert events[0]["type"] == "metering"

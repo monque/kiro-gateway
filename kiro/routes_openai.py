@@ -51,7 +51,7 @@ from kiro.converters_openai import build_kiro_payload
 from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response, stream_with_first_token_retry
 from kiro.streaming_core import KiroRefusalError
 from kiro.http_client import KiroHttpClient
-from kiro.utils import generate_conversation_id
+from kiro.utils import extract_upstream_model, generate_conversation_id
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
 
@@ -320,8 +320,10 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
             model_cache = account.model_cache
             model_resolver = account.model_resolver
             
-            # Generate conversation ID
-            conversation_id = generate_conversation_id()
+            # Generate a stable conversation ID from the conversation prefix
+            conversation_id = generate_conversation_id(
+                [msg.model_dump() for msg in request_data.messages]
+            )
             
             # Build payload for Kiro
             # profileArn is required by runtime.kiro.dev for all auth types
@@ -335,6 +337,8 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                 )
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
+            
+            upstream_model = extract_upstream_model(kiro_payload)
             
             # Log Kiro payload
             try:
@@ -390,7 +394,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                     auth_manager=auth_manager,
                                     initial_response=response,
                                     request_messages=messages_for_tokenizer,
-                                    request_tools=tools_for_tokenizer
+                                    request_tools=tools_for_tokenizer,
+                                    conversation_id=conversation_id,
+                                    upstream_model=upstream_model,
                                 ):
                                     yield chunk
                             except GeneratorExit:
@@ -437,7 +443,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                 model_cache,
                                 auth_manager,
                                 request_messages=messages_for_tokenizer,
-                                request_tools=tools_for_tokenizer
+                                request_tools=tools_for_tokenizer,
+                                conversation_id=conversation_id,
+                                upstream_model=upstream_model,
                             )
                         except KiroRefusalError as e:
                             # Upstream content filter refusal - return explicit
@@ -594,8 +602,10 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         model_cache = account.model_cache
         model_resolver = account.model_resolver
     
-    # Generate conversation ID for Kiro API (random UUID, not used for tracking)
-    conversation_id = generate_conversation_id()
+    # Generate a stable conversation ID from the conversation prefix
+    conversation_id = generate_conversation_id(
+        [msg.model_dump() for msg in request_data.messages]
+    )
     
     # Build payload for Kiro
     # profileArn is required by runtime.kiro.dev for all auth types
@@ -609,6 +619,8 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    
+    upstream_model = extract_upstream_model(kiro_payload)
     
     # Log Kiro payload
     try:
@@ -712,7 +724,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                         auth_manager=auth_manager,
                         initial_response=response,
                         request_messages=messages_for_tokenizer,
-                        request_tools=tools_for_tokenizer
+                        request_tools=tools_for_tokenizer,
+                        conversation_id=conversation_id,
+                        upstream_model=upstream_model,
                     ):
                         yield chunk
                 except GeneratorExit:
@@ -763,7 +777,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     model_cache,
                     auth_manager,
                     request_messages=messages_for_tokenizer,
-                    request_tools=tools_for_tokenizer
+                    request_tools=tools_for_tokenizer,
+                    conversation_id=conversation_id,
+                    upstream_model=upstream_model,
                 )
             except KiroRefusalError as e:
                 # Upstream content filter refusal - return explicit
