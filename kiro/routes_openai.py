@@ -51,6 +51,14 @@ from kiro.converters_openai import build_kiro_payload
 from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response, stream_with_first_token_retry
 from kiro.streaming_core import KiroRefusalError
 from kiro.http_client import KiroHttpClient
+from kiro.kiro_errors import (
+    FORMAT_OPENAI,
+    KiroUpstreamHttpError,
+    format_kiro_error_for_client,
+    log_client_error_hint,
+    parse_kiro_error,
+    streaming_error_http_status,
+)
 from kiro.utils import extract_upstream_model, generate_conversation_id
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
@@ -379,6 +387,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                         # Streaming mode
                         async def stream_wrapper():
                             streaming_error = None
+                            logged_status = None
                             client_disconnected = False
                             try:
                                 async def make_retry_request():
@@ -402,6 +411,17 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                             except GeneratorExit:
                                 client_disconnected = True
                                 logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
+                            except KiroUpstreamHttpError as e:
+                                # Kiro rejected a retried request with a classified error
+                                # (e.g. context overflow). Headers are already sent, so the
+                                # error is delivered as a chunk in the client's format.
+                                streaming_error = e
+                                logged_status = streaming_error_http_status(e)
+                                try:
+                                    yield f"data: {json.dumps(e.client_payload, ensure_ascii=False)}\n\n"
+                                    yield "data: [DONE]\n\n"
+                                except Exception:
+                                    pass
                             except Exception as e:
                                 # Starlette sends the HTTP response headers BEFORE the
                                 # first body chunk is produced, so by the time any error
@@ -411,6 +431,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                 # response already started". Instead we end the stream
                                 # gracefully after sending [DONE] to unblock the client.
                                 streaming_error = e
+                                logged_status = streaming_error_http_status(e)
                                 try:
                                     yield "data: [DONE]\n\n"
                                 except Exception:
@@ -420,14 +441,18 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                 if streaming_error:
                                     error_type = type(streaming_error).__name__
                                     error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
-                                    logger.error(f"HTTP 500 - POST /v1/chat/completions (streaming) - [{error_type}] {error_msg[:100]}")
+                                    if isinstance(streaming_error, KiroUpstreamHttpError):
+                                        # Upstream rejection (e.g. context overflow) - not a server failure
+                                        logger.warning(f"HTTP {logged_status} - POST /v1/chat/completions (streaming) - [{error_type}] {error_msg[:100]}")
+                                    else:
+                                        logger.error(f"HTTP {logged_status} - POST /v1/chat/completions (streaming) - [{error_type}] {error_msg[:100]}")
                                 elif client_disconnected:
                                     logger.info(f"HTTP 200 - POST /v1/chat/completions (streaming) - client disconnected")
                                 else:
                                     logger.info(f"HTTP 200 - POST /v1/chat/completions (streaming) - completed")
                                 if debug_logger:
                                     if streaming_error:
-                                        debug_logger.flush_on_error(500, str(streaming_error))
+                                        debug_logger.flush_on_error(logged_status, str(streaming_error))
                                     else:
                                         debug_logger.discard_buffers()
                         
@@ -486,18 +511,11 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     error_text = error_content.decode('utf-8', errors='replace')
                     
                     # Extract error reason and save for final return
-                    error_reason = None
-                    try:
-                        error_json = json.loads(error_text)
-                        from kiro.kiro_errors import enhance_kiro_error
-                        error_info = enhance_kiro_error(error_json)
-                        error_reason = error_info.reason
-                        last_error_message = error_info.user_message
-                        last_error_status = response.status_code
-                        logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
-                    except (json.JSONDecodeError, KeyError):
-                        last_error_message = error_text
-                        last_error_status = response.status_code
+                    error_info = parse_kiro_error(error_text)
+                    error_reason = error_info.reason
+                    last_error_message = error_info.user_message
+                    last_error_status = response.status_code
+                    logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
                     
                     # Classify error
                     error_type = classify_error(response.status_code, error_reason)
@@ -510,19 +528,19 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                         )
                         
                         logger.warning(f"HTTP {response.status_code} - POST /v1/chat/completions - {last_error_message[:100]}")
+                        log_client_error_hint(
+                            error_info, request_data.model,
+                            model_cache.get_max_input_tokens(request_data.model)
+                        )
                         
                         if debug_logger:
                             debug_logger.flush_on_error(response.status_code, last_error_message)
                         
                         return JSONResponse(
                             status_code=response.status_code,
-                            content={
-                                "error": {
-                                    "message": last_error_message,
-                                    "type": "kiro_api_error",
-                                    "code": response.status_code
-                                }
-                            }
+                            content=format_kiro_error_for_client(
+                                error_info, response.status_code, FORMAT_OPENAI
+                            )
                         )
                     
                     else:  # ErrorType.RECOVERABLE
@@ -664,18 +682,15 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
             await http_client.close()
             error_text = error_content.decode('utf-8', errors='replace')
             
-            # Try to parse JSON response from Kiro to extract error message
-            error_message = error_text
-            try:
-                error_json = json.loads(error_text)
-                # Enhance Kiro API errors with user-friendly messages
-                from kiro.kiro_errors import enhance_kiro_error
-                error_info = enhance_kiro_error(error_json)
-                error_message = error_info.user_message
-                # Log original error for debugging
-                logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
-            except (json.JSONDecodeError, KeyError):
-                pass
+            # Enhance Kiro API errors with user-friendly, client-recognizable messages
+            error_info = parse_kiro_error(error_text)
+            error_message = error_info.user_message
+            # Log original error for debugging
+            logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
+            log_client_error_hint(
+                error_info, request_data.model,
+                model_cache.get_max_input_tokens(request_data.model)
+            )
             
             # Log access log for error (before flush, so it gets into app_logs)
             logger.warning(
@@ -689,13 +704,9 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
             # Return error in OpenAI API format
             return JSONResponse(
                 status_code=response.status_code,
-                content={
-                    "error": {
-                        "message": error_message,
-                        "type": "kiro_api_error",
-                        "code": response.status_code
-                    }
-                }
+                content=format_kiro_error_for_client(
+                    error_info, response.status_code, FORMAT_OPENAI
+                )
             )
         
         # Prepare data for fallback token counting
@@ -707,6 +718,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
             # Streaming mode with first token retry
             async def stream_wrapper():
                 streaming_error = None
+                logged_status = None
                 client_disconnected = False
                 try:
                     # Create retry request function for retries
@@ -733,6 +745,17 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     # Client disconnected - this is normal
                     client_disconnected = True
                     logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
+                except KiroUpstreamHttpError as e:
+                    # Kiro rejected a retried request with a classified error
+                    # (e.g. context overflow). Headers are already sent, so the
+                    # error is delivered as a chunk in the client's format.
+                    streaming_error = e
+                    logged_status = streaming_error_http_status(e)
+                    try:
+                        yield f"data: {json.dumps(e.client_payload, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                    except Exception:
+                        pass
                 except Exception as e:
                     # Starlette sends the HTTP response headers BEFORE the first
                     # body chunk is produced, so by the time any error is raised
@@ -742,6 +765,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     # Instead we end the stream gracefully after sending [DONE] to
                     # unblock the client (so it doesn't hang waiting for data).
                     streaming_error = e
+                    logged_status = streaming_error_http_status(e)
                     try:
                         yield "data: [DONE]\n\n"
                     except Exception:
@@ -752,7 +776,11 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     if streaming_error:
                         error_type = type(streaming_error).__name__
                         error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
-                        logger.error(f"HTTP 500 - POST /v1/chat/completions (streaming) - [{error_type}] {error_msg[:100]}")
+                        if isinstance(streaming_error, KiroUpstreamHttpError):
+                            # Upstream rejection (e.g. context overflow) - not a server failure
+                            logger.warning(f"HTTP {logged_status} - POST /v1/chat/completions (streaming) - [{error_type}] {error_msg[:100]}")
+                        else:
+                            logger.error(f"HTTP {logged_status} - POST /v1/chat/completions (streaming) - [{error_type}] {error_msg[:100]}")
                     elif client_disconnected:
                         logger.info(f"HTTP 200 - POST /v1/chat/completions (streaming) - client disconnected")
                     else:
@@ -760,7 +788,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     # Write debug logs AFTER streaming completes
                     if debug_logger:
                         if streaming_error:
-                            debug_logger.flush_on_error(500, str(streaming_error))
+                            debug_logger.flush_on_error(logged_status, str(streaming_error))
                         else:
                             debug_logger.discard_buffers()
             

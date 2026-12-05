@@ -19,8 +19,15 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from kiro.routes_anthropic import verify_anthropic_api_key, router
-from kiro.config import PROXY_API_KEY
+from kiro.config import PROXY_API_KEY, DEFAULT_MAX_INPUT_TOKENS
 from kiro.streaming_core import KiroRefusalError
+from kiro.kiro_errors import (
+    CONTEXT_OVERFLOW_MESSAGE,
+    FORMAT_ANTHROPIC,
+    KiroUpstreamHttpError,
+    to_upstream_http_error,
+)
+from kiro.models_anthropic import AnthropicMessagesRequest, AnthropicMessage
 
 
 # =============================================================================
@@ -2630,3 +2637,502 @@ class TestMessagesRefusal:
         assert response.status_code == 400
         assert "REASONING_EXTRACTION" in response.json()["error"]["message"]
         print("✅ Refusal returned 400 with category")
+
+
+# =============================================================================
+# Tests for upstream HTTP errors returned to the client
+# =============================================================================
+
+# Real upstream body that made a long client session fail with
+# "Model context limit reached" (reason: CONTENT_LENGTH_EXCEEDS_THRESHOLD)
+CONTEXT_OVERFLOW_UPSTREAM_BODY = json.dumps({
+    "message": "Input is too long.",
+    "reason": "CONTENT_LENGTH_EXCEEDS_THRESHOLD"
+})
+
+
+def _upstream_error_response(status_code: int, body: bytes) -> AsyncMock:
+    """
+    Build a mocked non-200 upstream response.
+
+    Args:
+        status_code: HTTP status returned by the mocked Kiro API
+        body: Raw error body returned by response.aread()
+
+    Returns:
+        AsyncMock configured as an httpx.Response with an error status
+    """
+    print(f"Creating upstream error response (status={status_code}, body={body!r})...")
+    response = AsyncMock()
+    response.status_code = status_code
+    response.aread = AsyncMock(return_value=body)
+    return response
+
+
+class TestMessagesContextOverflow:
+    """
+    Tests for upstream CONTENT_LENGTH_EXCEEDS_THRESHOLD in /v1/messages.
+
+    Must surface as Anthropic "invalid_request_error" with a "prompt is too long"
+    message so Anthropic-compatible clients recognize it and compact + retry.
+    """
+    
+    def _post(self, test_client, valid_proxy_api_key, upstream_response, stream: bool = False):
+        """POST a minimal messages request while the upstream returns ``upstream_response``."""
+        with patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=upstream_response):
+            return test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "gpt-5.6-sol",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": stream
+                }
+            )
+    
+    def test_non_streaming_returns_invalid_request_error(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Verifies a context overflow is returned as Anthropic invalid_request_error.
+        Purpose: Match the Anthropic error taxonomy instead of the gateway-specific api_error.
+        """
+        print("Setup: Upstream returns 400 CONTENT_LENGTH_EXCEEDS_THRESHOLD...")
+        upstream = _upstream_error_response(400, CONTEXT_OVERFLOW_UPSTREAM_BODY.encode())
+        
+        print("Action: POST with stream=false...")
+        response = self._post(test_client, valid_proxy_api_key, upstream, stream=False)
+        
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 400
+        
+        body = response.json()
+        print(f"Body: {body}")
+        assert body == {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": CONTEXT_OVERFLOW_MESSAGE
+            }
+        }
+        print("✅ Context overflow returned as invalid_request_error")
+    
+    def test_streaming_returns_invalid_request_error_before_stream(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Verifies the same error for stream=true, sent before the stream starts.
+        Purpose: Streaming clients must get a real HTTP 400, not an SSE body.
+        """
+        print("Setup: Upstream returns 400 CONTENT_LENGTH_EXCEEDS_THRESHOLD...")
+        upstream = _upstream_error_response(400, CONTEXT_OVERFLOW_UPSTREAM_BODY.encode())
+        
+        print("Action: POST with stream=true...")
+        response = self._post(test_client, valid_proxy_api_key, upstream, stream=True)
+        
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 400
+        assert response.headers["content-type"].startswith("application/json")
+        assert "event:" not in response.text
+        
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "invalid_request_error"
+        assert body["error"]["message"] == CONTEXT_OVERFLOW_MESSAGE
+        print("✅ Streaming request rejected with HTTP 400 before the stream began")
+    
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_error_is_recognizable_by_agent_clients(self, test_client, valid_proxy_api_key, stream):
+        """
+        What it does: Verifies the raw response carries what Anthropic-compatible clients match on.
+        Purpose: Clients treat 400 + "prompt is too long" as "compact the conversation and retry".
+        """
+        print(f"Setup: stream={stream}, upstream context overflow...")
+        upstream = _upstream_error_response(400, CONTEXT_OVERFLOW_UPSTREAM_BODY.encode())
+        
+        print("Action: POST...")
+        response = self._post(test_client, valid_proxy_api_key, upstream, stream=stream)
+        
+        raw_lower = response.text.lower()
+        print("Verification: Response carries the standard type and phrase...")
+        assert "invalid_request_error" in raw_lower
+        assert "prompt is too long" in raw_lower
+        assert "api_error" not in raw_lower
+        print("✅ Response is recognizable as a context overflow")
+    
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_logs_client_hint_with_model_and_window(self, test_client, valid_proxy_api_key, stream):
+        """
+        What it does: Verifies the server log gets a hint naming the model and the reported window.
+        Purpose: The operator sees the likely cause (client context window too large) without digging.
+        """
+        print(f"Setup: stream={stream}, upstream context overflow...")
+        upstream = _upstream_error_response(400, CONTEXT_OVERFLOW_UPSTREAM_BODY.encode())
+        
+        print("Action: POST while capturing logs...")
+        with patch("kiro.kiro_errors.logger") as mock_logger:
+            self._post(test_client, valid_proxy_api_key, upstream, stream=stream)
+        
+        hints = [
+            call.args[0] for call in mock_logger.info.call_args_list
+            if call.args and "Context overflow on model" in call.args[0]
+        ]
+        print(f"Hints: {hints}")
+        assert len(hints) == 1
+        assert "gpt-5.6-sol" in hints[0]
+        assert str(DEFAULT_MAX_INPUT_TOKENS) in hints[0]
+        print("✅ Hint logged with model name and token window")
+
+
+class TestMessagesUpstreamErrorShapes:
+    """Tests for how other upstream HTTP errors are returned in /v1/messages."""
+    
+    def _post(self, test_client, valid_proxy_api_key, upstream_response, stream: bool = False):
+        """POST a minimal messages request while the upstream returns ``upstream_response``."""
+        with patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=upstream_response):
+            return test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": stream
+                }
+            )
+    
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_unclassified_error_keeps_legacy_shape(self, test_client, valid_proxy_api_key, stream):
+        """
+        What it does: Verifies errors without a standard equivalent keep the gateway shape.
+        Purpose: Backward compatibility for clients built against existing gateway errors.
+        """
+        print(f"Setup: stream={stream}, upstream returns unknown reason...")
+        upstream = _upstream_error_response(400, b'{"message": "Boom", "reason": "SOME_NEW_REASON"}')
+        
+        print("Action: POST...")
+        response = self._post(test_client, valid_proxy_api_key, upstream, stream=stream)
+        
+        print(f"Status: {response.status_code}, Body: {response.json()}")
+        assert response.status_code == 400
+        assert response.json() == {
+            "type": "error",
+            "error": {"type": "api_error", "message": "Boom (reason: SOME_NEW_REASON)"}
+        }
+        print("✅ Legacy shape preserved for unclassified error")
+    
+    @pytest.mark.parametrize("status_code,body", [
+        (502, b"<html><body>Bad Gateway</body></html>"),  # proxy HTML page
+        (503, b"Service Unavailable"),                    # plain text
+        (400, b"[]"),                                     # JSON array, not an error object
+        (400, b"null"),                                   # JSON null
+        (400, b"429"),                                    # JSON number
+        (400, b'{"message": "a",'),                       # truncated JSON
+        (400, b""),                                       # empty body
+    ])
+    def test_malformed_upstream_body_is_surfaced_not_500(self, test_client, valid_proxy_api_key, status_code, body):
+        """
+        What it does: Verifies malformed upstream bodies are passed through with the upstream status.
+        Purpose: The legacy inline parser crashed on non-object JSON and turned an upstream 400 into a gateway 500.
+        """
+        print(f"Setup: upstream returns {status_code} with body {body!r}...")
+        upstream = _upstream_error_response(status_code, body)
+        
+        print("Action: POST...")
+        response = self._post(test_client, valid_proxy_api_key, upstream)
+        
+        print(f"Status: {response.status_code}")
+        assert response.status_code == status_code
+        
+        body_json = response.json()
+        assert body_json["type"] == "error"
+        assert body_json["error"]["type"] == "api_error"
+        assert body_json["error"]["message"] == body.decode("utf-8")
+        print("✅ Malformed body surfaced with upstream status (no internal error)")
+
+
+class TestMessagesRetryRejection:
+    """
+    Tests for upstream errors raised while a streaming response is already in progress.
+
+    A first-token timeout triggers a retried request. If Kiro rejects that retry, the
+    HTTP status can no longer change, so the error must be delivered as an SSE error event.
+    """
+    
+    def _streaming_request(self, test_client, valid_proxy_api_key, failing_stream):
+        """POST a streaming request whose retry stream raises after a partial event."""
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        
+        with patch('kiro.routes_anthropic.stream_with_first_token_retry_anthropic', failing_stream), \
+             patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=mock_response):
+            return test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "gpt-5.6-sol",
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": True
+                }
+            )
+    
+    def test_context_overflow_on_retry_emits_invalid_request_error_event(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Verifies a context overflow on a retried request is streamed as an error event.
+        Purpose: Streaming and non-streaming requests must surface the same recognizable error.
+        """
+        print("Setup: Retry stream yields an event, then Kiro rejects with context overflow...")
+        upstream_error = to_upstream_http_error(400, CONTEXT_OVERFLOW_UPSTREAM_BODY, FORMAT_ANTHROPIC)
+        assert isinstance(upstream_error, KiroUpstreamHttpError)
+        
+        async def failing_stream(*args, **kwargs):
+            yield 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n'
+            raise upstream_error
+        
+        print("Action: POST with stream=true...")
+        response = self._streaming_request(test_client, valid_proxy_api_key, failing_stream)
+        
+        print(f"Status: {response.status_code}")
+        assert response.status_code == 200
+        
+        body = response.text
+        print("Verification: Partial event and error event present...")
+        assert "message_start" in body
+        assert "event: error" in body
+        assert "invalid_request_error" in body
+        assert "prompt is too long" in body
+        print("✅ Context overflow on retry delivered as error event")
+    
+    def test_error_event_payload_matches_non_streaming_shape(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Verifies the streamed error event has the same body as the HTTP 400 response.
+        Purpose: One error shape for clients regardless of when the rejection happens.
+        """
+        print("Setup: Retry stream rejected with context overflow...")
+        upstream_error = to_upstream_http_error(400, CONTEXT_OVERFLOW_UPSTREAM_BODY, FORMAT_ANTHROPIC)
+        
+        async def failing_stream(*args, **kwargs):
+            raise upstream_error
+            yield  # pragma: no cover - never reached
+        
+        print("Action: POST with stream=true...")
+        response = self._streaming_request(test_client, valid_proxy_api_key, failing_stream)
+        
+        events = [
+            json.loads(line[len("data:"):]) for line in response.text.splitlines()
+            if line.startswith("data:")
+        ]
+        print(f"Error event: {events}")
+        assert events == [upstream_error.client_payload]
+        assert events[0]["error"]["type"] == "invalid_request_error"
+    
+    def test_context_overflow_on_retry_is_logged_with_upstream_status(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Verifies the access log reports the upstream 400 as a warning, not a 500 error.
+        Purpose: An upstream rejection is not a server failure.
+        """
+        print("Setup: Retry stream rejected with context overflow...")
+        upstream_error = to_upstream_http_error(400, CONTEXT_OVERFLOW_UPSTREAM_BODY, FORMAT_ANTHROPIC)
+        
+        async def failing_stream(*args, **kwargs):
+            raise upstream_error
+            yield  # pragma: no cover - never reached
+        
+        print("Action: POST while capturing logs...")
+        with patch("kiro.routes_anthropic.logger") as mock_logger:
+            self._streaming_request(test_client, valid_proxy_api_key, failing_stream)
+        
+        warnings = [call.args[0] for call in mock_logger.warning.call_args_list if call.args]
+        errors = [call.args[0] for call in mock_logger.error.call_args_list if call.args]
+        print(f"Warnings: {warnings}")
+        assert any("HTTP 400 - POST /v1/messages (streaming)" in line for line in warnings)
+        assert not any("HTTP 500 - POST /v1/messages (streaming)" in line for line in errors)
+        print("✅ Logged as upstream HTTP 400 warning")
+    
+    def test_unclassified_error_on_retry_keeps_api_error_event(self, test_client, valid_proxy_api_key):
+        """
+        What it does: Verifies other mid-stream exceptions still emit a generic api_error event.
+        Purpose: Preserve existing behavior for errors without a standard shape.
+        """
+        print("Setup: Retry stream raises a legacy Exception...")
+        
+        async def failing_stream(*args, **kwargs):
+            yield 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n'
+            raise Exception("Simulated mid-stream failure")
+        
+        print("Action: POST with stream=true...")
+        response = self._streaming_request(test_client, valid_proxy_api_key, failing_stream)
+        
+        body = response.text
+        assert response.status_code == 200
+        assert "event: error" in body
+        assert "api_error" in body
+        assert "Simulated mid-stream failure" in body
+        assert "invalid_request_error" not in body
+        print("✅ Unclassified error still emits api_error event")
+
+
+# =============================================================================
+# Tests for upstream HTTP errors in Account System mode (failover loop)
+# =============================================================================
+
+class TestMessagesAccountSystemUpstreamErrors:
+    """Tests for upstream errors in the Account System failover loop."""
+    
+    def _request(self, manager):
+        """Build a mock request with the Account System enabled."""
+        print("Setup: Building request with account_system=True...")
+        request = Mock()
+        request.app.state.account_system = True
+        request.app.state.account_manager = manager
+        request.app.state.http_client = None
+        return request
+    
+    def _manager(self, account):
+        """Build a mock account manager that always hands out ``account``."""
+        print("Setup: Building mock account manager...")
+        manager = Mock()
+        manager.get_next_account = AsyncMock(return_value=account)
+        manager.report_failure = AsyncMock()
+        manager.report_success = AsyncMock()
+        manager._accounts = {account.id: account}
+        return manager
+    
+    @pytest.mark.asyncio
+    async def test_context_overflow_is_fatal_and_returns_invalid_request_error(self, mock_account):
+        """
+        What it does: Verifies a context overflow is FATAL (no failover) and returned in standard shape.
+        Purpose: The request itself is too large - retrying on other accounts cannot help.
+        """
+        from kiro.routes_anthropic import messages
+        from kiro.account_errors import ErrorType
+        
+        print("Arrange: Single account, upstream returns context overflow...")
+        manager = self._manager(mock_account)
+        request = self._request(manager)
+        request_data = AnthropicMessagesRequest(
+            model="gpt-5.6-sol",
+            max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="Hello")]
+        )
+        upstream = _upstream_error_response(400, CONTEXT_OVERFLOW_UPSTREAM_BODY.encode())
+        
+        print("Act: Calling route...")
+        with patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=upstream):
+            response = await messages(request, request_data, anthropic_version=None)
+        
+        print(f"Assert: status={response.status_code}")
+        assert response.status_code == 400
+        assert json.loads(response.body) == {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": CONTEXT_OVERFLOW_MESSAGE}
+        }
+        
+        # Tried exactly one account and reported a FATAL failure for it
+        manager.get_next_account.assert_called_once()
+        manager.report_failure.assert_called_once_with(
+            mock_account.id, "gpt-5.6-sol", ErrorType.FATAL, 400, "CONTENT_LENGTH_EXCEEDS_THRESHOLD"
+        )
+        manager.report_success.assert_not_called()
+        print("✅ Context overflow returned immediately without failover")
+    
+    @pytest.mark.asyncio
+    async def test_unclassified_fatal_error_keeps_legacy_shape(self, mock_account):
+        """
+        What it does: Verifies other FATAL errors keep the gateway shape in Account System mode.
+        Purpose: Backward compatibility in failover mode.
+        """
+        from kiro.routes_anthropic import messages
+        from kiro.account_errors import ErrorType
+        
+        print("Arrange: Single account, upstream returns 'Improperly formed request.'...")
+        manager = self._manager(mock_account)
+        request = self._request(manager)
+        request_data = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5",
+            max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="Hello")]
+        )
+        upstream = _upstream_error_response(400, b'{"message": "Improperly formed request.", "reason": null}')
+        
+        print("Act: Calling route...")
+        with patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=upstream):
+            response = await messages(request, request_data, anthropic_version=None)
+        
+        print(f"Assert: status={response.status_code}")
+        assert response.status_code == 400
+        body = json.loads(response.body)
+        assert body["error"]["type"] == "api_error"
+        assert "problem persists" in body["error"]["message"]
+        manager.report_failure.assert_called_once_with(
+            mock_account.id, "claude-sonnet-4-5", ErrorType.FATAL, 400, "UNKNOWN"
+        )
+        print("✅ Legacy shape preserved in Account System mode")
+    
+    @pytest.mark.asyncio
+    async def test_malformed_upstream_body_is_fatal_passthrough(self, mock_account):
+        """
+        What it does: Verifies a JSON array body is passed through instead of crashing the failover loop.
+        Purpose: Malformed upstream bodies must not surface as internal errors.
+        """
+        from kiro.routes_anthropic import messages
+        from kiro.account_errors import ErrorType
+        
+        print("Arrange: Upstream returns 400 with a JSON array body...")
+        manager = self._manager(mock_account)
+        request = self._request(manager)
+        request_data = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5",
+            max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="Hello")]
+        )
+        upstream = _upstream_error_response(400, b"[]")
+        
+        print("Act: Calling route...")
+        with patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=upstream):
+            response = await messages(request, request_data, anthropic_version=None)
+        
+        print(f"Assert: status={response.status_code}")
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"]["message"] == "[]"
+        manager.report_failure.assert_called_once_with(
+            mock_account.id, "claude-sonnet-4-5", ErrorType.FATAL, 400, "UNKNOWN"
+        )
+        print("✅ Malformed body passed through in Account System mode")
+    
+    @pytest.mark.asyncio
+    async def test_streaming_retry_rejection_emits_error_event(self, mock_account):
+        """
+        What it does: Verifies a context overflow on a retried request is streamed as an error event.
+        Purpose: The failover loop's stream wrapper must handle it like legacy mode does.
+        """
+        from kiro.routes_anthropic import messages
+        
+        print("Arrange: Retry stream rejected with context overflow...")
+        manager = self._manager(mock_account)
+        request = self._request(manager)
+        request_data = AnthropicMessagesRequest(
+            model="gpt-5.6-sol",
+            max_tokens=1024,
+            messages=[AnthropicMessage(role="user", content="Hello")],
+            stream=True
+        )
+        upstream_error = to_upstream_http_error(400, CONTEXT_OVERFLOW_UPSTREAM_BODY, FORMAT_ANTHROPIC)
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        
+        async def failing_stream(*args, **kwargs):
+            raise upstream_error
+            yield  # pragma: no cover - never reached
+        
+        print("Act: Calling route and draining the stream...")
+        with patch('kiro.routes_anthropic.stream_with_first_token_retry_anthropic', failing_stream), \
+             patch('kiro.http_client.KiroHttpClient.request_with_retry', return_value=mock_response):
+            response = await messages(request, request_data, anthropic_version=None)
+            chunks = [chunk async for chunk in response.body_iterator]
+        
+        body = "".join(chunks)
+        print(f"Assert: stream body: {body[:200]!r}...")
+        assert body.startswith("event: error\n")
+        assert "invalid_request_error" in body
+        assert "prompt is too long" in body
+        manager.report_success.assert_called_once_with(mock_account.id, "gpt-5.6-sol")
+        print("✅ Context overflow on retry delivered in Account System mode")

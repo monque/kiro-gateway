@@ -54,6 +54,7 @@ from kiro.config import (
 )
 from kiro.tokenizer import count_tokens, count_message_tokens, count_tools_tokens
 from kiro.usage_ledger import record_usage, API_OPENAI
+from kiro.kiro_errors import FORMAT_OPENAI, to_upstream_http_error
 
 # Import from streaming_core - reuse shared parsing logic
 from kiro.streaming_core import (
@@ -843,7 +844,10 @@ async def stream_with_first_token_retry(
         Strings in SSE format
     
     Raises:
-        HTTPException: After exhausting all attempts
+        HTTPException: After exhausting all attempts, or when Kiro returns an
+            unclassified HTTP error on a retried request
+        KiroUpstreamHttpError: When Kiro rejects a retried request with a
+            classified error (e.g. context overflow)
     
     Example:
         >>> async def make_req():
@@ -854,8 +858,13 @@ async def stream_with_first_token_retry(
         ... ):
         ...     print(chunk)
     """
-    def create_http_error(status_code: int, error_text: str) -> HTTPException:
-        """Create HTTPException for HTTP errors."""
+    def create_http_error(status_code: int, error_text: str) -> Exception:
+        """Create exception for an HTTP error returned by Kiro on a retried request."""
+        # Classified errors (e.g. context overflow) carry a client-recognizable
+        # payload so routes can deliver them even though the stream has started.
+        upstream_error = to_upstream_http_error(status_code, error_text, FORMAT_OPENAI)
+        if upstream_error is not None:
+            return upstream_error
         return HTTPException(
             status_code=status_code,
             detail=f"Upstream API error: {error_text}"

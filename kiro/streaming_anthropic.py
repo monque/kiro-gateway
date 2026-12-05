@@ -58,6 +58,7 @@ from kiro.usage_ledger import (
     SOURCE_ESTIMATED,
     SOURCE_SUBTRACTION,
 )
+from kiro.kiro_errors import FORMAT_ANTHROPIC, to_upstream_http_error
 
 if TYPE_CHECKING:
     from kiro.auth import KiroAuthManager
@@ -1279,10 +1280,18 @@ async def stream_with_first_token_retry_anthropic(
         Strings in Anthropic SSE format
     
     Raises:
-        Exception with Anthropic error format after exhausting all attempts
+        Exception with Anthropic error format after exhausting all attempts, or
+            when Kiro returns an unclassified HTTP error on a retried request
+        KiroUpstreamHttpError: When Kiro rejects a retried request with a
+            classified error (e.g. context overflow)
     """
     def create_http_error(status_code: int, error_text: str) -> Exception:
-        """Create exception for HTTP errors in Anthropic format."""
+        """Create exception for an HTTP error returned by Kiro on a retried request."""
+        # Classified errors (e.g. context overflow) carry a client-recognizable
+        # payload so routes can deliver them even though the stream has started.
+        upstream_error = to_upstream_http_error(status_code, error_text, FORMAT_ANTHROPIC)
+        if upstream_error is not None:
+            return upstream_error
         return Exception(json.dumps({
             "type": "error",
             "error": {

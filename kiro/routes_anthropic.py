@@ -52,6 +52,14 @@ from kiro.streaming_anthropic import (
 )
 from kiro.http_client import KiroHttpClient
 from kiro.streaming_core import KiroRefusalError
+from kiro.kiro_errors import (
+    FORMAT_ANTHROPIC,
+    KiroUpstreamHttpError,
+    format_kiro_error_for_client,
+    log_client_error_hint,
+    parse_kiro_error,
+    streaming_error_http_status,
+)
 from kiro.utils import extract_upstream_model, generate_conversation_id
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
@@ -474,6 +482,7 @@ async def messages(
                         # Streaming mode
                         async def stream_wrapper():
                             streaming_error = None
+                            logged_status = None
                             client_disconnected = False
                             try:
                                 async def make_retry_request():
@@ -506,8 +515,20 @@ async def messages(
                                     yield error_event
                                 except Exception:
                                     pass
+                            except KiroUpstreamHttpError as e:
+                                # Kiro rejected a retried request with a classified error
+                                # (e.g. context overflow). Headers are already sent, so the
+                                # error is delivered as an Anthropic error event.
+                                streaming_error = e
+                                logged_status = streaming_error_http_status(e)
+                                try:
+                                    error_event = f'event: error\ndata: {json.dumps(e.client_payload)}\n\n'
+                                    yield error_event
+                                except Exception:
+                                    pass
                             except Exception as e:
                                 streaming_error = e
+                                logged_status = streaming_error_http_status(e)
                                 try:
                                     error_event = f'event: error\ndata: {json.dumps({"type": "error", "error": {"type": "api_error", "message": str(e)}})}\n\n'
                                     yield error_event
@@ -521,8 +542,11 @@ async def messages(
                                     if isinstance(streaming_error, KiroRefusalError):
                                         # Upstream refusal - expected condition, not a server failure
                                         logger.warning(f"HTTP 200 - POST /v1/messages (streaming) - upstream refusal [{streaming_error.category}]: {error_msg[:100]}")
+                                    elif isinstance(streaming_error, KiroUpstreamHttpError):
+                                        # Upstream rejection (e.g. context overflow) - not a server failure
+                                        logger.warning(f"HTTP {logged_status} - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
                                     else:
-                                        logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
+                                        logger.error(f"HTTP {logged_status} - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
                                 elif client_disconnected:
                                     logger.info(f"HTTP 200 - POST /v1/messages (streaming) - client disconnected")
                                 else:
@@ -530,7 +554,7 @@ async def messages(
                                 
                                 if debug_logger:
                                     if streaming_error:
-                                        debug_logger.flush_on_error(500, str(streaming_error))
+                                        debug_logger.flush_on_error(logged_status, str(streaming_error))
                                     else:
                                         debug_logger.discard_buffers()
                         
@@ -596,18 +620,11 @@ async def messages(
                     error_text = error_content.decode('utf-8', errors='replace')
                     
                     # Extract error reason and save for final return
-                    error_reason = None
-                    try:
-                        error_json = json.loads(error_text)
-                        from kiro.kiro_errors import enhance_kiro_error
-                        error_info = enhance_kiro_error(error_json)
-                        error_reason = error_info.reason
-                        last_error_message = error_info.user_message
-                        last_error_status = response.status_code
-                        logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
-                    except (json.JSONDecodeError, KeyError):
-                        last_error_message = error_text
-                        last_error_status = response.status_code
+                    error_info = parse_kiro_error(error_text)
+                    error_reason = error_info.reason
+                    last_error_message = error_info.user_message
+                    last_error_status = response.status_code
+                    logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
                     
                     # Classify error
                     error_type = classify_error(response.status_code, error_reason)
@@ -620,19 +637,19 @@ async def messages(
                         )
                         
                         logger.warning(f"HTTP {response.status_code} - POST /v1/messages - {last_error_message[:100]}")
+                        log_client_error_hint(
+                            error_info, request_data.model,
+                            model_cache.get_max_input_tokens(request_data.model)
+                        )
                         
                         if debug_logger:
                             debug_logger.flush_on_error(response.status_code, last_error_message)
                         
                         return JSONResponse(
                             status_code=response.status_code,
-                            content={
-                                "type": "error",
-                                "error": {
-                                    "type": "api_error",
-                                    "message": last_error_message
-                                }
-                            }
+                            content=format_kiro_error_for_client(
+                                error_info, response.status_code, FORMAT_ANTHROPIC
+                            )
                         )
                     
                     else:  # ErrorType.RECOVERABLE
@@ -831,18 +848,15 @@ async def messages(
             await http_client.close()
             error_text = error_content.decode('utf-8', errors='replace')
             
-            # Try to parse JSON response from Kiro to extract error message
-            error_message = error_text
-            try:
-                error_json = json.loads(error_text)
-                # Enhance Kiro API errors with user-friendly messages
-                from kiro.kiro_errors import enhance_kiro_error
-                error_info = enhance_kiro_error(error_json)
-                error_message = error_info.user_message
-                # Log original error for debugging
-                logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
-            except (json.JSONDecodeError, KeyError):
-                pass
+            # Enhance Kiro API errors with user-friendly, client-recognizable messages
+            error_info = parse_kiro_error(error_text)
+            error_message = error_info.user_message
+            # Log original error for debugging
+            logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
+            log_client_error_hint(
+                error_info, request_data.model,
+                model_cache.get_max_input_tokens(request_data.model)
+            )
             
             # Log access log for error (before flush, so it gets into app_logs)
             logger.warning(
@@ -856,19 +870,16 @@ async def messages(
             # Return error in Anthropic format
             return JSONResponse(
                 status_code=response.status_code,
-                content={
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": error_message
-                    }
-                }
+                content=format_kiro_error_for_client(
+                    error_info, response.status_code, FORMAT_ANTHROPIC
+                )
             )
         
         if request_data.stream:
             # Streaming mode with first token retry
             async def stream_wrapper():
                 streaming_error = None
+                logged_status = None
                 client_disconnected = False
                 try:
                     # Create retry request function for retries
@@ -903,8 +914,20 @@ async def messages(
                         yield error_event
                     except Exception:
                         pass
+                except KiroUpstreamHttpError as e:
+                    # Kiro rejected a retried request with a classified error
+                    # (e.g. context overflow). Headers are already sent, so the
+                    # error is delivered as an Anthropic error event.
+                    streaming_error = e
+                    logged_status = streaming_error_http_status(e)
+                    try:
+                        error_event = f'event: error\ndata: {json.dumps(e.client_payload)}\n\n'
+                        yield error_event
+                    except Exception:
+                        pass
                 except Exception as e:
                     streaming_error = e
+                    logged_status = streaming_error_http_status(e)
                     # Send error event to client, then gracefully end the stream
                     try:
                         error_event = f'event: error\ndata: {json.dumps({"type": "error", "error": {"type": "api_error", "message": str(e)}})}\n\n'
@@ -919,8 +942,11 @@ async def messages(
                         if isinstance(streaming_error, KiroRefusalError):
                             # Upstream refusal - expected condition, not a server failure
                             logger.warning(f"HTTP 200 - POST /v1/messages (streaming) - upstream refusal [{streaming_error.category}]: {error_msg[:100]}")
+                        elif isinstance(streaming_error, KiroUpstreamHttpError):
+                            # Upstream rejection (e.g. context overflow) - not a server failure
+                            logger.warning(f"HTTP {logged_status} - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
                         else:
-                            logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
+                            logger.error(f"HTTP {logged_status} - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
                     elif client_disconnected:
                         logger.info(f"HTTP 200 - POST /v1/messages (streaming) - client disconnected")
                     else:
@@ -928,7 +954,7 @@ async def messages(
                     
                     if debug_logger:
                         if streaming_error:
-                            debug_logger.flush_on_error(500, str(streaming_error))
+                            debug_logger.flush_on_error(logged_status, str(streaming_error))
                         else:
                             debug_logger.discard_buffers()
             

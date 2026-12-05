@@ -1539,6 +1539,164 @@ class TestStreamWithFirstTokenRetryAnthropic:
 
 
 # ==================================================================================================
+# Tests for HTTP errors returned by Kiro on a retried request
+# ==================================================================================================
+
+# Real upstream body that made a long client session fail with
+# "Model context limit reached" (reason: CONTENT_LENGTH_EXCEEDS_THRESHOLD)
+CONTEXT_OVERFLOW_UPSTREAM_BODY = json.dumps({
+    "message": "Input is too long.",
+    "reason": "CONTENT_LENGTH_EXCEEDS_THRESHOLD"
+})
+
+
+def _upstream_error_response(status_code: int, body: bytes) -> AsyncMock:
+    """Build a mocked non-200 upstream response whose body is ``body``."""
+    print(f"Creating upstream error response (status={status_code}, body={body!r})...")
+    response = AsyncMock()
+    response.status_code = status_code
+    response.aread = AsyncMock(return_value=body)
+    response.aclose = AsyncMock()
+    return response
+
+
+class TestStreamWithFirstTokenRetryAnthropicUpstreamErrors:
+    """
+    Tests for HTTP errors returned by Kiro while a retried stream is being set up.
+
+    A first-token timeout triggers a retried request. If Kiro rejects it with a
+    classified error (context overflow), the error must carry the Anthropic error
+    shape so routes can deliver it even though the response has already started.
+    """
+    
+    async def _drain(self, make_request, mock_model_cache, mock_auth_manager, max_retries=3):
+        """Consume stream_with_first_token_retry_anthropic and return the yielded chunks."""
+        chunks = []
+        async for chunk in stream_with_first_token_retry_anthropic(
+            make_request=make_request,
+            model="gpt-5.6-sol",
+            model_cache=mock_model_cache,
+            auth_manager=mock_auth_manager,
+            max_retries=max_retries,
+            first_token_timeout=30
+        ):
+            chunks.append(chunk)
+        return chunks
+    
+    @pytest.mark.asyncio
+    async def test_context_overflow_raises_typed_error_with_anthropic_payload(
+        self, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies a context overflow becomes KiroUpstreamHttpError with an Anthropic payload.
+        Goal: The retried request surfaces the same standard shape as a pre-stream rejection.
+        """
+        from kiro.kiro_errors import CONTEXT_OVERFLOW_MESSAGE, KiroUpstreamHttpError
+        
+        print("Setup: make_request returns 400 CONTENT_LENGTH_EXCEEDS_THRESHOLD...")
+        error_response = _upstream_error_response(400, CONTEXT_OVERFLOW_UPSTREAM_BODY.encode())
+        
+        async def mock_make_request():
+            return error_response
+        
+        print("Action: Running stream_with_first_token_retry_anthropic...")
+        with pytest.raises(KiroUpstreamHttpError) as exc_info:
+            await self._drain(mock_make_request, mock_model_cache, mock_auth_manager)
+        
+        error = exc_info.value
+        print(f"Caught: {error}")
+        assert error.status_code == 400
+        assert error.error_info.reason == "CONTENT_LENGTH_EXCEEDS_THRESHOLD"
+        assert error.client_payload == {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": CONTEXT_OVERFLOW_MESSAGE
+            }
+        }
+        error_response.aclose.assert_called()
+        print("✓ Context overflow raised as typed error with standard payload")
+    
+    @pytest.mark.asyncio
+    async def test_context_overflow_on_retry_after_timeout_is_not_retried_again(
+        self, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Verifies the real retry loop raises the typed error when the attempt after a timeout is rejected.
+        Goal: A too-large request must not be retried again - it only produces KiroUpstreamHttpError.
+        """
+        from kiro.kiro_errors import KiroUpstreamHttpError
+        from kiro.streaming_core import FirstTokenTimeoutError
+        
+        print("Setup: First attempt times out, retry returns 400 context overflow...")
+        ok_response = AsyncMock()
+        ok_response.status_code = 200
+        ok_response.aclose = AsyncMock()
+        responses = [ok_response, _upstream_error_response(400, CONTEXT_OVERFLOW_UPSTREAM_BODY.encode())]
+        
+        call_count = 0
+        
+        async def mock_make_request():
+            nonlocal call_count
+            call_count += 1
+            return responses.pop(0)
+        
+        async def mock_stream_kiro_to_anthropic(*args, **kwargs):
+            raise FirstTokenTimeoutError("Timeout!")
+            yield  # pragma: no cover - never reached
+        
+        print("Action: Running stream_with_first_token_retry_anthropic...")
+        with patch('kiro.streaming_anthropic.stream_kiro_to_anthropic', mock_stream_kiro_to_anthropic):
+            with pytest.raises(KiroUpstreamHttpError) as exc_info:
+                await self._drain(mock_make_request, mock_model_cache, mock_auth_manager)
+        
+        print(f"make_request called {call_count} times, caught {exc_info.value}")
+        assert call_count == 2
+        assert exc_info.value.client_payload["error"]["type"] == "invalid_request_error"
+        print("✓ Typed error raised on first rejection, no further retries")
+    
+    @pytest.mark.parametrize("status_code,body", [
+        (500, b"Internal Server Error"),
+        (502, b"<html>Bad Gateway</html>"),
+        (400, b'{"message": "Improperly formed request.", "reason": null}'),
+        (400, b'{"message": "Boom", "reason": "SOME_NEW_REASON"}'),
+        (400, b"[]"),
+        (429, b""),
+    ])
+    @pytest.mark.asyncio
+    async def test_unclassified_http_error_keeps_legacy_anthropic_exception(
+        self, mock_model_cache, mock_auth_manager, status_code, body
+    ):
+        """
+        What it does: Verifies unclassified upstream errors still raise the legacy Anthropic-formatted Exception.
+        Goal: No behavior change for errors without a standard shape.
+        """
+        from kiro.kiro_errors import KiroUpstreamHttpError
+        
+        print(f"Setup: make_request returns {status_code} with {body!r}...")
+        error_response = _upstream_error_response(status_code, body)
+        
+        async def mock_make_request():
+            return error_response
+        
+        print("Action: Running stream_with_first_token_retry_anthropic...")
+        with pytest.raises(Exception) as exc_info:
+            await self._drain(mock_make_request, mock_model_cache, mock_auth_manager)
+        
+        print(f"Caught: {exc_info.value}")
+        assert not isinstance(exc_info.value, KiroUpstreamHttpError)
+        error_json = json.loads(str(exc_info.value))
+        assert error_json == {
+            "type": "error",
+            "error": {
+                "type": "api_error",
+                "message": f"Upstream API error: {body.decode('utf-8')}"
+            }
+        }
+        print("✓ Legacy Anthropic-formatted exception preserved for unclassified error")
+
+
+# ==================================================================================================
 # Tests for truncation detection
 # ==================================================================================================
 
