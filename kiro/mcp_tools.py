@@ -81,7 +81,7 @@ async def call_kiro_mcp_api(
     """
     Call Kiro MCP API for web_search.
     
-    URL: {auth_manager.q_host}/mcp
+    URL: {auth_manager.mcp_host}/mcp (q.{region}.amazonaws.com; runtime.*.kiro.dev rejects /mcp)
     Headers: Authorization, x-amzn-codewhisperer-optout, Content-Type
     Timeout: 60 seconds
     
@@ -154,7 +154,7 @@ async def call_kiro_mcp_api(
             "Content-Type": "application/json"
         }
         
-        mcp_url = f"{auth_manager.q_host}/mcp"
+        mcp_url = f"{auth_manager.mcp_host}/mcp"
         logger.debug(f"Calling MCP API: {mcp_url}")
         
         async with httpx.AsyncClient(timeout=60.0) as client:

@@ -184,6 +184,15 @@ KIRO_API_HOST_TEMPLATE: str = "https://runtime.{region}.kiro.dev"
 # Host for Q API (ListAvailableModels)
 KIRO_Q_HOST_TEMPLATE: str = "https://runtime.{region}.kiro.dev"
 
+# Host for the MCP API (web_search).
+# runtime.{region}.kiro.dev does NOT serve /mcp usefully: it answers 400
+# "profileArn is required" without an ARN and 403 "not authorized" with one.
+# The Q Developer endpoint serves /mcp with the same bearer token and needs no ARN.
+# Override with KIRO_MCP_HOST (full URL, no trailing slash) for regions where
+# q.{region}.amazonaws.com is not available.
+KIRO_MCP_HOST_TEMPLATE: str = "https://q.{region}.amazonaws.com"
+KIRO_MCP_HOST_OVERRIDE: str = os.getenv("KIRO_MCP_HOST", "").strip().rstrip("/")
+
 # ==================================================================================================
 # Token Settings
 # ==================================================================================================
@@ -594,4 +603,14 @@ def get_kiro_api_host(region: str) -> str:
 def get_kiro_q_host(region: str) -> str:
     """Return Q API host for the specified region."""
     return KIRO_Q_HOST_TEMPLATE.format(region=region)
+
+
+def get_kiro_mcp_host(region: str) -> str:
+    """Return MCP API host (web_search) for the specified region.
+
+    KIRO_MCP_HOST, when set, takes precedence over the regional template.
+    """
+    if KIRO_MCP_HOST_OVERRIDE:
+        return KIRO_MCP_HOST_OVERRIDE
+    return KIRO_MCP_HOST_TEMPLATE.format(region=region)
 

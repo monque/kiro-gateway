@@ -148,6 +148,34 @@ class TestCallKiroMCPAPI:
         assert results["results"][0]["url"] == "https://python.org"
     
     @pytest.mark.asyncio
+    async def test_mcp_api_posts_to_mcp_host_not_runtime_host(self, mock_auth_manager):
+        """
+        What it does: Verifies the MCP call targets auth_manager.mcp_host, not q_host.
+        Purpose: runtime.<region>.kiro.dev rejects /mcp (400 profileArn required /
+        403 not authorized), so web_search silently failed when q_host was used.
+        """
+        print("Setup: Mocking successful MCP response...")
+        payload = {"results": [], "totalResults": 0, "query": "q"}
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json = Mock(return_value={
+            "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        })
+        mock_post = AsyncMock(return_value=mock_response)
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value.post = mock_post
+        
+        print("Action: Calling call_kiro_mcp_api...")
+        with patch("kiro.mcp_tools.httpx.AsyncClient", return_value=mock_client):
+            await call_kiro_mcp_api("q", mock_auth_manager)
+        
+        called_url = mock_post.call_args.args[0]
+        print(f"Comparing URL: Got '{called_url}'")
+        assert called_url == f"{mock_auth_manager.mcp_host}/mcp"
+        assert called_url == "https://q.us-east-1.amazonaws.com/mcp"
+        assert "kiro.dev" not in called_url
+    
+    @pytest.mark.asyncio
     async def test_mcp_api_error_response(self, mock_auth_manager):
         """
         What it does: Verifies handling of MCP API error response.

@@ -505,6 +505,41 @@ class TestKiroAuthManagerProperties:
 # Tests for account_identifier property (usage ledger cross-referencing)
 # =============================================================================
 
+class TestKiroAuthManagerMcpHost:
+    """Tests for the MCP (web_search) host resolution."""
+    
+    def test_mcp_host_uses_q_amazonaws_for_region(self):
+        """
+        What it does: Verifies mcp_host is q.<region>.amazonaws.com.
+        Purpose: runtime.<region>.kiro.dev does not serve /mcp.
+        """
+        manager = KiroAuthManager(refresh_token="t", region="eu-west-1")
+        print(f"mcp_host: {manager.mcp_host}")
+        assert manager.mcp_host == "https://q.eu-west-1.amazonaws.com"
+        assert manager.mcp_host != manager.q_host
+    
+    def test_mcp_host_override_env(self):
+        """
+        What it does: Verifies KIRO_MCP_HOST overrides the regional template.
+        Purpose: Allow regions without q.<region>.amazonaws.com; trailing slash stripped.
+        """
+        from kiro import config
+        with patch.object(config, "KIRO_MCP_HOST_OVERRIDE", "https://mcp.example.com"):
+            assert config.get_kiro_mcp_host("us-east-1") == "https://mcp.example.com"
+            manager = KiroAuthManager(refresh_token="t", region="us-east-1")
+        print(f"mcp_host: {manager.mcp_host}")
+        assert manager.mcp_host == "https://mcp.example.com"
+    
+    def test_mcp_host_default_without_override(self):
+        """
+        What it does: Verifies an empty override falls back to the template.
+        Purpose: Guard against empty KIRO_MCP_HOST producing a broken URL.
+        """
+        from kiro import config
+        with patch.object(config, "KIRO_MCP_HOST_OVERRIDE", ""):
+            assert config.get_kiro_mcp_host("ap-south-1") == "https://q.ap-south-1.amazonaws.com"
+
+
 class TestKiroAuthManagerAccountIdentifier:
     """Tests for KiroAuthManager.account_identifier property."""
     
