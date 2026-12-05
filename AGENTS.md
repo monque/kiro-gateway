@@ -281,7 +281,7 @@ kiro-gateway/
 │   ├── models_openai.py             # OpenAI Pydantic models
 │   ├── models_anthropic.py          # Anthropic Pydantic models
 │   ├── network_errors.py            # Network error classification
-│   ├── kiro_errors.py               # Kiro API error enhancement
+│   ├── kiro_errors.py               # Kiro API error enhancement and client formatting
 │   ├── exceptions.py                # Exception handlers
 │   ├── payload_guards.py            # Request payload validation
 │   ├── truncation_state.py          # Truncation state tracking

@@ -155,7 +155,9 @@ kiro-gateway/
 | `MAX_RETRIES` | Макс. количество повторов | 3 |
 | `BASE_RETRY_DELAY` | Базовая задержка retry | 1.0 сек |
 | `MODEL_CACHE_TTL` | TTL кэша моделей | 3600 сек (1 час) |
-| `DEFAULT_MAX_INPUT_TOKENS` | Макс. input токенов по умолчанию | 200000 |
+| `MODEL_CONTEXT_WINDOWS` | Измеренные окна контекста по моделям; приоритетнее `tokenLimits` | `{"gpt-5.6-sol": 1000000}` |
+| `DEFAULT_MAX_INPUT_TOKENS` | Макс. input токенов по умолчанию для моделей без override | 1000000 |
+| `CLIENT_SESSION_HEADERS` | Заголовки для ID сессии клиента, по порядку | `x-kiro-session-id,x-session-id,...` |
 | `TOOL_DESCRIPTION_MAX_LENGTH` | Макс. длина описания tool | 10000 символов |
 | `DEBUG_MODE` | Режим отладочного логирования | `off` (off/errors/all) |
 | `DEBUG_DIR` | Директория для debug логов | `debug_logs` |

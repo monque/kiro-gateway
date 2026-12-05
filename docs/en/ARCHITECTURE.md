@@ -155,7 +155,9 @@ Centralized storage of all settings:
 | `MAX_RETRIES` | Max retry attempts | 3 |
 | `BASE_RETRY_DELAY` | Base retry delay | 1.0 sec |
 | `MODEL_CACHE_TTL` | Model cache TTL | 3600 sec (1 hour) |
-| `DEFAULT_MAX_INPUT_TOKENS` | Default max input tokens | 200000 |
+| `MODEL_CONTEXT_WINDOWS` | Measured per-model context windows; wins over upstream `tokenLimits` | `{"gpt-5.6-sol": 1000000}` |
+| `DEFAULT_MAX_INPUT_TOKENS` | Default max input tokens for models without an override | 1000000 |
+| `CLIENT_SESSION_HEADERS` | Headers checked, in order, for a client session ID | `x-kiro-session-id,x-session-id,...` |
 | `TOOL_DESCRIPTION_MAX_LENGTH` | Max tool description length | 10000 characters |
 | `DEBUG_MODE` | Debug logging mode | `off` (off/errors/all) |
 | `DEBUG_DIR` | Debug logs directory | `debug_logs` |

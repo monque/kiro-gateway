@@ -736,6 +736,10 @@ The gateway maintains an append-only ledger of actual token and credit consumpti
 # .env
 USAGE_LEDGER_ENABLED="true"              # set "false" to disable
 USAGE_LEDGER_FILE="usage_ledger.jsonl"   # any path; parent dirs auto-created
+
+# Optional: headers checked, in order, for a client session ID.
+# When none is present the gateway falls back to a content fingerprint.
+CLIENT_SESSION_HEADERS="x-kiro-session-id,x-opencode-session-id,x-opencode-session,x-session-id,x-conversation-id,x-client-session-id"
 ```
 
 Each line looks like:
@@ -749,25 +753,27 @@ Each line looks like:
   "upstream_model": "gpt-5.6-terra",
   "account": "/home/user/.aws/sso/cache/kiro-auth-token.json",
   "conversation_id": "0f3c1d2e9a8b7c6d",
+  "client_session_id": "session-7f3a9c",
+  "conversation_id_source": "header:x-session-id",
   "request_id": "chatcmpl-1a2b3c",
   "status": "completed",
-  "input_tokens": 12013,
+  "input_tokens": 59952,
   "output_tokens": 113,
   "thinking_tokens": 0,
-  "total_tokens": 12126,
+  "total_tokens": 60065,
   "input_token_source": "subtraction",
   "stop_reason": "tool_calls",
   "duration_ms": 3210,
   "context_usage_percentage": 6.0065,
-  "context_window": 200000,
+  "context_window": 1000000,
   "credits": {
     "used": 0.0002606,
     "unit": "credit",
     "events": 1,
     "source": "upstream_metering",
-    "per_1k_input": 0.0000217,
+    "per_1k_input": 0.0000043,
     "per_1k_output": 0.0023062,
-    "per_1k_total": 0.0000215,
+    "per_1k_total": 0.0000043,
     "breakdown": [{"unit": "credit", "unit_plural": "credits", "credits": 0.0002606}]
   },
   "credits_used": 0.0002606,
@@ -782,7 +788,9 @@ Each line looks like:
 | `model` | Model name as reported to the client |
 | `upstream_model` | Model ID actually sent to Kiro (after alias normalization) |
 | `account` | Credential source; matches account ids in `state.json` for cross-referencing |
-| `conversation_id` | Session identifier; group turns of one agent loop with `--group-by conversation` |
+| `conversation_id` | Stable 16-char conversation identifier sent to Kiro; group turns of one agent loop with `--group-by conversation` |
+| `client_session_id` | Raw client-provided session ID, present only when the client sent one (header or `metadata`) |
+| `conversation_id_source` | `fingerprint` or `header:<name>` / `body:<key>`; tells you whether `conversation_id` came from the client or from message-content hashing |
 | `request_id` | Gateway response ID (`chatcmpl-...`/`msg_...`) for cross-referencing logs |
 | `status` | `completed`, `refused`, `error` or `client_disconnected` |
 | `input_tokens` / `output_tokens` / `total_tokens` | Token counts (same numbers as the `usage` field returned to the client) |
@@ -798,6 +806,7 @@ Each line looks like:
 Notes:
 
 - Kiro bills credits in its `meteringEvent`; the gateway now records that value per request (including refusals/errors that consumed credits).
+- **Session grouping:** when a client sends a session header (for example `x-session-id`) or Anthropic `metadata.session_id`, the gateway uses it for `conversation_id` and records the raw value in `client_session_id`. Without one, it hashes the system prompt plus the first user message, which can split one logical session when either changes. Clients that support custom headers should send `x-kiro-session-id`.
 - Token counts are still gateway estimates (tiktoken + upstream context usage), identical to what clients receive in `usage`.
 - Requests that fail before any output or metering are not recorded; if any output or credits were observed, the entry is written with the appropriate `status`.
 - The file grows unboundedly — rotate or archive it as needed. `tail -f usage_ledger.jsonl` works for live monitoring.
@@ -823,11 +832,17 @@ python -m kiro.usage_report --since 2026-11-19 --group-by model
 # Top conversations by credits
 python -m kiro.usage_report --group-by conversation --top 20
 
+# Top client sessions (when the client sends a session header)
+python -m kiro.usage_report --group-by client_session --top 20
+
+# How many records still rely on content fingerprinting
+python -m kiro.usage_report --group-by conversation_source
+
 # Machine-readable output
 python -m kiro.usage_report --json
 ```
 
-Each report shows total credits, credits per request, credits per 1K input/output tokens, token counts, status counts and the selected grouping (`day`, `model`, `upstream_model`, `conversation`, `api`, `status`, `account`).
+Each report shows total credits, credits per request, credits per 1K input/output tokens, token counts, status counts and the selected grouping (`day`, `model`, `upstream_model`, `conversation`, `client_session`, `conversation_source`, `api`, `status`, `account`).
 
 #### Prompt cache and credit efficiency
 
@@ -846,7 +861,7 @@ Kiro caches repeated prompt prefixes server-side even though the wire carries no
 Caching mechanisms differ:
 
 - **Claude models** cache by **content prefix**: the same prompt prefix is discounted even if the conversation ID changes.
-- **GPT-5.6 models** cache by **conversation ID**: a stable `conversationId` is required. The gateway derives this ID from the system prompt plus the first user message, so a conversation keeps the same ID across turns. A new first message or a changed system prompt starts a cold cache.
+- **GPT-5.6 models** cache by **conversation ID**: a stable `conversationId` is required. Send `x-kiro-session-id` (or another configured header) so the gateway can reuse the client session ID directly. Without one it falls back to hashing the system prompt plus the first user message, so a new first message or a changed system prompt starts a cold cache.
 - **Open-weight models** (DeepSeek, MiniMax, GLM, Qwen) and Grok 4.7 showed no cache discount in probes.
 
 Kiro does not report cache-hit token counts, so the ledger exposes the observable proxy: `credits.per_1k_input` per request and the `CR/1K-IN` report column. Falling values across turns of the same `conversation_id` indicate that the prefix cache is working; flat or rising values indicate full-price re-billing of the context.
@@ -925,6 +940,35 @@ Your SSO region may differ from the Q API region. The gateway auto-detects this 
 ```env
 KIRO_API_REGION="eu-central-1"
 ```
+
+---
+
+### Context Limit Errors
+
+**Error: "Model context limit reached. Conversation size exceeds model capacity."**
+
+The upstream model rejected the request because the conversation no longer fits its context window. The gateway returns this in a client-recognizable way (OpenAI error code `context_length_exceeded`, Anthropic `invalid_request_error` with a "prompt is too long" message), so agent clients such as OpenCode and Cline can compact the conversation and retry automatically.
+
+If the error keeps appearing before the client compacts on its own, the client's context-window setting for the model is probably larger than what the gateway can actually serve. The gateway reports token usage against the model's real window, in this order: `MODEL_CONTEXT_WINDOWS` (measured per-model values in `kiro/config.py`), then the `tokenLimits` returned by Kiro, then the `DEFAULT_MAX_INPUT_TOKENS` fallback (1,000,000). `gpt-5.6-sol` is pinned to 1,000,000 from the measurements in `probe_gpt56_sol_results.md`.
+
+Note that the runtime endpoint used by default (`runtime.<region>.kiro.dev`) does not expose `ListAvailableModels`, so the gateway falls back to its static model list, which carries no `tokenLimits`. Add measured windows to `MODEL_CONTEXT_WINDOWS`; for models without an entry, match the client setting to `DEFAULT_MAX_INPUT_TOKENS`:
+
+```jsonc
+// OpenCode example (~/.config/opencode/opencode.json)
+{
+  "providers": {
+    "kiro-gateway": {
+      "models": {
+        "gpt-5.6-sol": {
+          "limit": { "context": 1000000, "output": 16384 }
+        }
+      }
+    }
+  }
+}
+```
+
+The client then starts compacting well before the upstream limit is hit (by default it keeps 15% of the window free, i.e. it compacts around 85%). That margin also covers the ~5% of the window Kiro reserves for output. When the error does appear: start a new session, compact the conversation manually, and avoid a single huge tool result or paste right after a near-full context.
 
 ---
 
