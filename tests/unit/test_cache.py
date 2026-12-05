@@ -214,6 +214,66 @@ class TestModelInfoCacheGetMaxInputTokens:
         assert max_tokens == 200000
     
     @pytest.mark.asyncio
+    async def test_context_override_wins_over_upstream_token_limits(self):
+        """
+        What it does: Verifies MODEL_CONTEXT_WINDOWS takes precedence over tokenLimits.
+        Purpose: A measured per-model window must not be silently overridden by an
+                 upstream value that is missing or wrong for pass-through models.
+        """
+        print("Setup: cache with gpt-5.6-sol advertising a 200k token limit...")
+        cache = ModelInfoCache()
+        await cache.update([{
+            "modelId": "gpt-5.6-sol",
+            "tokenLimits": {"maxInputTokens": 200000},
+        }])
+
+        print("Action: resolving the effective window...")
+        max_tokens = cache.get_max_input_tokens("gpt-5.6-sol")
+
+        print(f"Assert: expected 1000000, got {max_tokens}")
+        assert max_tokens == 1_000_000
+
+    @pytest.mark.asyncio
+    async def test_context_override_applies_to_pass_through_models(self):
+        """
+        What it does: Verifies the override works when the model is absent from cache.
+        Purpose: Pass-through models have no tokenLimits, which was the original
+                 gpt-5.6-sol bug (usage scaled against a 200k window).
+        """
+        print("Setup: empty cache (pass-through model)...")
+        cache = ModelInfoCache()
+
+        print("Action: resolving window for gpt-5.6-sol...")
+        max_tokens = cache.get_max_input_tokens("gpt-5.6-sol")
+
+        print(f"Assert: expected 1000000, got {max_tokens}")
+        assert max_tokens == 1_000_000
+
+    @pytest.mark.asyncio
+    async def test_context_override_is_case_insensitive(self):
+        """
+        What it does: Verifies override lookup ignores letter case.
+        Purpose: Clients may send model IDs with different casing.
+        """
+        cache = ModelInfoCache()
+
+        print("Action: resolving window for GPT-5.6-SOL...")
+        max_tokens = cache.get_max_input_tokens("GPT-5.6-SOL")
+
+        print(f"Assert: expected 1000000, got {max_tokens}")
+        assert max_tokens == 1_000_000
+
+    def test_default_max_input_tokens_covers_pass_through_models(self):
+        """
+        What it does: Pins the fallback window used for models Kiro does not advertise.
+        Purpose: Pass-through models such as gpt-5.6-sol expose a ~1M-token window.
+                 A smaller fallback makes the gateway report usage on a 200k scale,
+                 so clients never see the context filling up and never compact.
+        """
+        print(f"Checking fallback window: {DEFAULT_MAX_INPUT_TOKENS}")
+        assert DEFAULT_MAX_INPUT_TOKENS == 1_000_000
+
+    @pytest.mark.asyncio
     async def test_get_max_input_tokens_returns_default_for_unknown(self, sample_models_data):
         """
         Что он делает: Проверяет возврат дефолта для неизвестной модели.

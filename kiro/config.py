@@ -305,8 +305,47 @@ FALLBACK_MODELS: List[Dict[str, str]] = [
 # Model cache TTL in seconds (1 hour)
 MODEL_CACHE_TTL: int = 3600
 
-# Default maximum number of input tokens
-DEFAULT_MAX_INPUT_TOKENS: int = 200000
+# Per-model context windows.
+#
+# The gateway converts Kiro's `contextUsagePercentage` into client-facing token
+# counts with:
+#
+#     prompt_tokens = contextUsagePercentage / 100 * context_window
+#
+# so an incorrect window makes every reported token count wrong by the same
+# factor. Kiro only exposes `tokenLimits` through /ListAvailableModels, and the
+# default runtime endpoint does not serve that list, so pass-through models have
+# no authoritative window.
+#
+# Values here take precedence over upstream `tokenLimits` and over
+# DEFAULT_MAX_INPUT_TOKENS. Add an entry whenever a model's real window has been
+# measured; this keeps the fallback honest for everything else.
+#
+# Measurement notes:
+# - gpt-5.6-sol: ~1,000,000-token window. Kiro accepts up to ~94.8% as input
+#   (~948K tokens) and reserves the rest for output. Measured with two padding
+#   sizes and a boundary search on 2026-11-28 (see probe_gpt56_sol_results.md).
+MODEL_CONTEXT_WINDOWS: Dict[str, int] = {
+    "gpt-5.6-sol": 1_000_000,
+}
+
+# Default maximum number of input tokens.
+#
+# Used only when the gateway has no per-model override and no tokenLimits:
+# - the model is not advertised by Kiro's /ListAvailableModels and is passed through
+# - a model is present but its tokenLimits are missing
+# - a hidden model is registered without an explicit limit
+#
+# Models that Kiro does advertise keep their upstream tokenLimits; entries in
+# MODEL_CONTEXT_WINDOWS still win over them. The fallback is intentionally the
+# largest known window: under-reporting is the dangerous direction because it
+# hides context growth from clients and lets them run into upstream 400s.
+#
+# Note: the default runtime endpoint (runtime.<region>.kiro.dev) does not expose
+# ListAvailableModels, so in that mode the gateway uses FALLBACK_MODELS, which
+# carries no tokenLimits. Every model without an override therefore uses this
+# fallback.
+DEFAULT_MAX_INPUT_TOKENS: int = 1_000_000
 
 # ==================================================================================================
 # Tool Description Handling (Kiro API Limitations)

@@ -30,7 +30,11 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
-from kiro.config import MODEL_CACHE_TTL, DEFAULT_MAX_INPUT_TOKENS
+from kiro.config import (
+    MODEL_CACHE_TTL,
+    DEFAULT_MAX_INPUT_TOKENS,
+    MODEL_CONTEXT_WINDOWS,
+)
 
 
 class ModelInfoCache:
@@ -120,11 +124,39 @@ class ModelInfoCache:
                 "modelId": display_name,
                 "modelName": display_name,
                 "description": f"Hidden model (internal: {internal_id})",
-                "tokenLimits": {"maxInputTokens": DEFAULT_MAX_INPUT_TOKENS},
+                "tokenLimits": {
+                    "maxInputTokens": self._context_override(display_name)
+                    or DEFAULT_MAX_INPUT_TOKENS
+                },
                 "_internal_id": internal_id,  # Store internal ID for reference
                 "_is_hidden": True,  # Mark as hidden model
             }
             logger.debug(f"Added hidden model: {display_name} → {internal_id}")
+
+    @staticmethod
+    def _context_override(model_id: str) -> Optional[int]:
+        """
+        Return the configured context window for a model, if any.
+
+        Lookup is exact first, then case-insensitive so client spellings such as
+        ``GPT-5.6-SOL`` still resolve to the measured window.
+
+        Args:
+            model_id: Model identifier as seen by the gateway
+
+        Returns:
+            Configured max input tokens, or None when no override is defined
+        """
+        if not model_id:
+            return None
+        value = MODEL_CONTEXT_WINDOWS.get(model_id)
+        if value is not None:
+            return value
+        lowered = model_id.lower()
+        for name, window in MODEL_CONTEXT_WINDOWS.items():
+            if name.lower() == lowered:
+                return window
+        return None
     
     def get_max_input_tokens(self, model_id: str) -> int:
         """
@@ -134,8 +166,15 @@ class ModelInfoCache:
             model_id: Model ID
         
         Returns:
-            Maximum number of input tokens or DEFAULT_MAX_INPUT_TOKENS
+            Maximum number of input tokens. Precedence:
+            1. MODEL_CONTEXT_WINDOWS override (measured per-model window)
+            2. upstream tokenLimits from /ListAvailableModels
+            3. DEFAULT_MAX_INPUT_TOKENS fallback
         """
+        override = self._context_override(model_id)
+        if override is not None:
+            return override
+
         model = self._cache.get(model_id)
         if model and model.get("tokenLimits"):
             return model["tokenLimits"].get("maxInputTokens") or DEFAULT_MAX_INPUT_TOKENS
