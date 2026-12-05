@@ -95,6 +95,8 @@ def _record_openai_ledger(
     model: str,
     upstream_model: Optional[str],
     conversation_id: Optional[str],
+    client_session_id: Optional[str],
+    conversation_id_source: Optional[str],
     request_id: str,
     streaming: bool,
     status: str,
@@ -121,6 +123,8 @@ def _record_openai_ledger(
         model: Model name reported to the client
         upstream_model: Model ID sent to Kiro
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         request_id: Gateway response ID
         streaming: Whether the client requested streaming mode
         status: Outcome ("completed", "refused", "error",
@@ -147,6 +151,8 @@ def _record_openai_ledger(
         input_token_source=input_token_source,
         stop_reason=stop_reason,
         conversation_id=conversation_id,
+        client_session_id=client_session_id,
+        conversation_id_source=conversation_id_source,
         upstream_model=upstream_model or model,
         request_id=request_id,
         status=status,
@@ -167,6 +173,8 @@ def _record_openai_partial(
     model: str,
     upstream_model: Optional[str],
     conversation_id: Optional[str],
+    client_session_id: Optional[str],
+    conversation_id_source: Optional[str],
     request_id: str,
     streaming: bool,
     status: str,
@@ -192,6 +200,8 @@ def _record_openai_partial(
         model: Model name reported to the client
         upstream_model: Model ID sent to Kiro
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         request_id: Gateway response ID
         streaming: Whether the client requested streaming mode
         status: Outcome ("refused", "error", "client_disconnected")
@@ -226,6 +236,8 @@ def _record_openai_partial(
         model=model,
         upstream_model=upstream_model,
         conversation_id=conversation_id,
+        client_session_id=client_session_id,
+        conversation_id_source=conversation_id_source,
         request_id=request_id,
         streaming=streaming,
         status=status,
@@ -253,6 +265,8 @@ async def stream_kiro_to_openai_internal(
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
     request_id: Optional[str] = None,
     streaming: bool = True
@@ -480,6 +494,8 @@ async def stream_kiro_to_openai_internal(
                         model=model,
                         upstream_model=upstream_model,
                         conversation_id=conversation_id,
+                        client_session_id=client_session_id,
+                        conversation_id_source=conversation_id_source,
                         request_id=completion_id,
                         streaming=streaming,
                         status="refused",
@@ -662,6 +678,8 @@ async def stream_kiro_to_openai_internal(
             model=model,
             upstream_model=upstream_model,
             conversation_id=conversation_id,
+            client_session_id=client_session_id,
+            conversation_id_source=conversation_id_source,
             request_id=completion_id,
             streaming=streaming,
             status="completed",
@@ -695,6 +713,8 @@ async def stream_kiro_to_openai_internal(
                 model=model,
                 upstream_model=upstream_model,
                 conversation_id=conversation_id,
+                client_session_id=client_session_id,
+                conversation_id_source=conversation_id_source,
                 request_id=completion_id,
                 streaming=streaming,
                 status="client_disconnected",
@@ -724,6 +744,8 @@ async def stream_kiro_to_openai_internal(
                 model=model,
                 upstream_model=upstream_model,
                 conversation_id=conversation_id,
+                client_session_id=client_session_id,
+                conversation_id_source=conversation_id_source,
                 request_id=completion_id,
                 streaming=streaming,
                 status="error",
@@ -762,6 +784,8 @@ async def stream_kiro_to_openai(
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
     request_id: Optional[str] = None,
     streaming: bool = True
@@ -781,6 +805,8 @@ async def stream_kiro_to_openai(
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         upstream_model: Model ID actually sent to Kiro
         request_id: Optional pre-generated response ID
         streaming: Whether the client requested streaming mode (recorded in usage ledger)
@@ -793,6 +819,8 @@ async def stream_kiro_to_openai(
         request_messages=request_messages,
         request_tools=request_tools,
         conversation_id=conversation_id,
+        client_session_id=client_session_id,
+        conversation_id_source=conversation_id_source,
         upstream_model=upstream_model,
         request_id=request_id,
         streaming=streaming
@@ -812,6 +840,8 @@ async def stream_with_first_token_retry(
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """
@@ -838,6 +868,8 @@ async def stream_with_first_token_retry(
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         upstream_model: Model ID actually sent to Kiro
     
     Yields:
@@ -889,6 +921,8 @@ async def stream_with_first_token_retry(
             request_messages=request_messages,
             request_tools=request_tools,
             conversation_id=conversation_id,
+            client_session_id=client_session_id,
+            conversation_id_source=conversation_id_source,
             upstream_model=upstream_model,
             streaming=True,
         ):
@@ -915,6 +949,8 @@ async def collect_stream_response(
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
 ) -> dict:
     """
@@ -932,6 +968,8 @@ async def collect_stream_response(
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         upstream_model: Model ID actually sent to Kiro
     
     Returns:
@@ -956,6 +994,8 @@ async def collect_stream_response(
         request_messages=request_messages,
         request_tools=request_tools,
         conversation_id=conversation_id,
+        client_session_id=client_session_id,
+        conversation_id_source=conversation_id_source,
         upstream_model=upstream_model,
         request_id=completion_id,
         streaming=False

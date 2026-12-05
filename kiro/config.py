@@ -600,6 +600,34 @@ ACCOUNT_CACHE_TTL: int = int(os.getenv("ACCOUNT_CACHE_TTL", "43200"))
 STATE_SAVE_INTERVAL_SECONDS: int = int(os.getenv("STATE_SAVE_INTERVAL_SECONDS", "10"))
 
 # ==================================================================================================
+# Client Session Identification
+# ==================================================================================================
+
+# Request headers checked, in order, for a client-provided session ID.
+# The first non-empty, well-formed value wins. A stable client session ID lets
+# the gateway group turns of one agent loop without hashing message content,
+# and it is also used to derive the upstream `conversationId`.
+#
+# Comma-separated list; override with the CLIENT_SESSION_HEADERS env variable.
+# Clients that do not send any of these headers fall back to content
+# fingerprinting (the legacy behavior).
+CLIENT_SESSION_HEADERS: List[str] = [
+    header.strip().lower()
+    for header in os.getenv(
+        "CLIENT_SESSION_HEADERS",
+        "x-kiro-session-id,x-opencode-session-id,x-opencode-session,"
+        "x-session-id,x-conversation-id,x-client-session-id",
+    ).split(",")
+    if header.strip()
+]
+
+# Maximum accepted length of a client session ID. Longer values are rejected
+# and fall back to fingerprinting so a malformed header cannot bloat the ledger.
+CLIENT_SESSION_ID_MAX_LENGTH: int = int(
+    os.getenv("CLIENT_SESSION_ID_MAX_LENGTH", "128")
+)
+
+# ==================================================================================================
 # Usage Ledger Settings
 # ==================================================================================================
 

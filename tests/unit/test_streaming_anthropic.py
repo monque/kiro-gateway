@@ -2152,6 +2152,8 @@ class TestStreamingAnthropicUsageLedger:
                 async for event in stream_kiro_to_anthropic(
                     mock_response, "claude-opus-5.5", mock_model_cache, mock_auth_manager,
                     conversation_id="conv-anth-1",
+                    client_session_id="sess-anth-1",
+                    conversation_id_source="header:x-kiro-session-id",
                     upstream_model="claude-opus-5.5",
                 ):
                     events.append(event)
@@ -2162,6 +2164,8 @@ class TestStreamingAnthropicUsageLedger:
         assert record["credits"]["used"] == 0.003
         assert record["credits"]["events"] == 1
         assert record["conversation_id"] == "conv-anth-1"
+        assert record["client_session_id"] == "sess-anth-1"
+        assert record["conversation_id_source"] == "header:x-kiro-session-id"
         assert record["upstream_model"] == "claude-opus-5.5"
         assert record["context_usage_percentage"] == 2.5
         assert record["status"] == "completed"
@@ -2285,6 +2289,8 @@ class TestStreamingAnthropicUsageLedger:
             result = await collect_anthropic_response(
                 mock_response, "claude-sonnet-4.5", mock_model_cache, mock_auth_manager,
                 conversation_id="conv-nonstream",
+                client_session_id="sess-nonstream",
+                conversation_id_source="body:session_id",
                 upstream_model="claude-sonnet-4.5",
             )
 
@@ -2292,6 +2298,8 @@ class TestStreamingAnthropicUsageLedger:
         record = read_ledger(ledger)[0]
         assert record["credits"]["used"] == 0.004
         assert record["conversation_id"] == "conv-nonstream"
+        assert record["client_session_id"] == "sess-nonstream"
+        assert record["conversation_id_source"] == "body:session_id"
         assert record["streaming"] is False
 
     @pytest.mark.asyncio

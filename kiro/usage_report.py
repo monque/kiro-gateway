@@ -33,6 +33,8 @@ Usage:
     python -m kiro.usage_report
     python -m kiro.usage_report --since 2026-11-19 --group-by model
     python -m kiro.usage_report --group-by conversation --top 20
+    python -m kiro.usage_report --group-by client_session --top 20
+    python -m kiro.usage_report --group-by conversation_source
     python -m kiro.usage_report --json
 """
 
@@ -52,6 +54,12 @@ GROUP_FIELDS: Dict[str, Callable[[Dict[str, Any]], str]] = {
         record.get("upstream_model") or record.get("model") or "unknown"
     ),
     "conversation": lambda record: str(record.get("conversation_id") or "unknown"),
+    "client_session": lambda record: str(
+        record.get("client_session_id") or "unknown"
+    ),
+    "conversation_source": lambda record: str(
+        record.get("conversation_id_source") or "unknown"
+    ),
     "api": lambda record: str(record.get("api") or "unknown"),
     "status": lambda record: str(record.get("status") or "completed"),
     "account": lambda record: str(record.get("account") or "unknown"),

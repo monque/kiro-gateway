@@ -32,6 +32,8 @@ Ledger record fields:
 - upstream_model: Model ID actually sent to Kiro (optional)
 - account: Credential source identifier (matches Account.id in state.json)
 - conversation_id: Stable conversation/session identifier (optional)
+- client_session_id: Raw client-provided session ID (optional)
+- conversation_id_source: "fingerprint", "header:<name>" or "body:<key>"
 - request_id: Gateway response ID (optional)
 - status: Outcome ("completed", "refused", "error", "client_disconnected")
 - input_tokens: Prompt tokens (from upstream context usage when available)
@@ -180,6 +182,8 @@ def _build_record(
     extra_usage: Optional[Dict[str, Any]] = None,
     *,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
     request_id: Optional[str] = None,
     status: str = "completed",
@@ -209,6 +213,10 @@ def _build_record(
             (e.g. cache tokens). None values are skipped.
         conversation_id: Stable conversation/session identifier used to group
             turns of one agent loop
+        client_session_id: Raw client-provided session ID (None when the
+            gateway fell back to content fingerprinting)
+        conversation_id_source: Where conversation_id came from
+            ("fingerprint", "header:<name>" or "body:<key>")
         upstream_model: Model ID actually sent to Kiro (after normalization)
         request_id: Gateway response ID (chatcmpl-.../msg_...)
         status: Request outcome ("completed", "refused", "error",
@@ -247,6 +255,10 @@ def _build_record(
 
     if conversation_id:
         record["conversation_id"] = conversation_id
+    if client_session_id:
+        record["client_session_id"] = client_session_id
+    if conversation_id_source:
+        record["conversation_id_source"] = conversation_id_source
     if upstream_model:
         record["upstream_model"] = upstream_model
     if request_id:
@@ -294,6 +306,8 @@ def record_usage(
     ledger_file: Optional[Union[str, Path]] = None,
     *,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
     request_id: Optional[str] = None,
     status: str = "completed",
@@ -326,6 +340,8 @@ def record_usage(
         ledger_file: Optional explicit ledger path override (used by tests);
             defaults to config.USAGE_LEDGER_FILE
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         upstream_model: Model ID actually sent to Kiro
         request_id: Gateway response ID
         status: Request outcome
@@ -358,6 +374,8 @@ def record_usage(
         stop_reason=stop_reason,
         extra_usage=extra_usage,
         conversation_id=conversation_id,
+        client_session_id=client_session_id,
+        conversation_id_source=conversation_id_source,
         upstream_model=upstream_model,
         request_id=request_id,
         status=status,

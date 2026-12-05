@@ -33,6 +33,7 @@ from kiro.kiro_errors import (
     to_upstream_http_error,
 )
 from kiro.models_openai import ChatCompletionRequest, ChatMessage
+from kiro.utils import derive_conversation_id_from_session
 
 
 # =============================================================================
@@ -2774,3 +2775,185 @@ class TestChatCompletionsAccountSystemUpstreamErrors:
         assert body.rstrip().endswith("data: [DONE]")
         manager.report_success.assert_called_once_with(mock_account.id, "gpt-5.6-sol")
         print("✅ Context overflow on retry delivered in Account System mode")
+
+
+class TestClientSessionIdentity:
+    """Tests for client-provided session IDs in /v1/chat/completions."""
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_header_session_id_is_used_for_upstream_conversation(
+        self, stream, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: Sends x-session-id and captures the streaming/collect kwargs.
+        Purpose: A client session ID must replace content fingerprinting and be
+                 forwarded to both streaming and non-streaming code paths.
+        """
+        captured = {}
+
+        if stream:
+            async def fake_stream(*args, **kwargs):
+                captured.update(kwargs)
+                yield 'data: [DONE]\n\n'
+
+            target = 'kiro.routes_openai.stream_with_first_token_retry'
+            patcher = patch(target, fake_stream)
+        else:
+            async def fake_collect(*args, **kwargs):
+                captured.update(kwargs)
+                return {
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "claude-sonnet-4.5",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "total_tokens": 2,
+                    },
+                }
+
+            target = 'kiro.routes_openai.collect_stream_response'
+            patcher = patch(target, fake_collect)
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        with patcher, patch(
+            'kiro.http_client.KiroHttpClient.request_with_retry',
+            return_value=mock_response,
+        ):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {valid_proxy_api_key}",
+                    "x-session-id": "sess-route",
+                },
+                json={
+                    "model": "claude-sonnet-4.5",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": stream,
+                },
+            )
+
+        assert response.status_code == 200
+        assert captured["client_session_id"] == "sess-route"
+        assert captured["conversation_id_source"] == "header:x-session-id"
+        assert captured["conversation_id"] == derive_conversation_id_from_session(
+            "sess-route"
+        )
+
+    def test_missing_session_header_falls_back_to_fingerprint(
+        self, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: Sends a request without any session header.
+        Purpose: Legacy clients must keep content-fingerprint grouping.
+        """
+        captured = {}
+
+        async def fake_collect(*args, **kwargs):
+            captured.update(kwargs)
+            return {
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "claude-sonnet-4.5",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        with patch('kiro.routes_openai.collect_stream_response', fake_collect), patch(
+            'kiro.http_client.KiroHttpClient.request_with_retry',
+            return_value=mock_response,
+        ):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                json={
+                    "model": "claude-sonnet-4.5",
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": False,
+                },
+            )
+
+        assert response.status_code == 200
+        assert captured["client_session_id"] is None
+        assert captured["conversation_id_source"] == "fingerprint"
+        assert len(captured["conversation_id"]) == 16
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_opencode_session_headers_reach_ledger(
+        self, stream, monkeypatch, tmp_path, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: Replays the exact session headers OpenCode sends.
+        Purpose: End-to-end check that OpenCode -> route -> streaming -> ledger
+                 preserves the client session ID for both modes.
+        """
+        ledger = tmp_path / "usage_ledger.jsonl"
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_ENABLED", True)
+        monkeypatch.setattr("kiro.config.USAGE_LEDGER_FILE", str(ledger))
+
+        async def fake_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="ok")
+            yield KiroEvent(type="context_usage", context_usage_percentage=0.001)
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        opencode_headers = {
+            "x-opencode-session": "ses_dd82929c5ffeL7bpu5Yb7xT2Zz",
+            "x-opencode-session-id": "ses_dd82929c5ffeL7bpu5Yb7xT2Zz",
+            "x-session-affinity": "ses_dd82929c5ffeL7bpu5Yb7xT2Zz",
+            "x-session-id": "ses_dd82929c5ffeL7bpu5Yb7xT2Zz",
+        }
+
+        with patch(
+            'kiro.streaming_openai.parse_kiro_stream', fake_parse_kiro_stream
+        ), patch(
+            'kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]
+        ), patch(
+            'kiro.http_client.KiroHttpClient.request_with_retry',
+            return_value=mock_response,
+        ):
+            response = test_client.post(
+                "/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {valid_proxy_api_key}",
+                    **opencode_headers,
+                },
+                json={
+                    "model": "claude-haiku-4.5",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": stream,
+                },
+            )
+
+        assert response.status_code == 200
+        records = read_ledger(ledger)
+        assert len(records) == 1
+        record = records[0]
+        assert record["client_session_id"] == "ses_dd82929c5ffeL7bpu5Yb7xT2Zz"
+        # x-opencode-session-id is earlier in CLIENT_SESSION_HEADERS than
+        # x-session-id, so it must be the recorded source.
+        assert record["conversation_id_source"] == "header:x-opencode-session-id"
+        assert record["conversation_id"] == derive_conversation_id_from_session(
+            "ses_dd82929c5ffeL7bpu5Yb7xT2Zz"
+        )

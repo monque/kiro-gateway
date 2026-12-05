@@ -77,6 +77,8 @@ def _record_anthropic_ledger(
     model: str,
     upstream_model: Optional[str],
     conversation_id: Optional[str],
+    client_session_id: Optional[str],
+    conversation_id_source: Optional[str],
     request_id: str,
     streaming: bool,
     status: str,
@@ -104,6 +106,8 @@ def _record_anthropic_ledger(
         model: Model name reported to the client
         upstream_model: Model ID sent to Kiro
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         request_id: Gateway response ID
         streaming: Whether the client requested streaming mode
         status: Outcome ("completed", "refused", ...)
@@ -131,6 +135,8 @@ def _record_anthropic_ledger(
         stop_reason=stop_reason,
         extra_usage=extra_usage,
         conversation_id=conversation_id,
+        client_session_id=client_session_id,
+        conversation_id_source=conversation_id_source,
         upstream_model=upstream_model or model,
         request_id=request_id,
         status=status,
@@ -151,6 +157,8 @@ def _record_anthropic_partial(
     model: str,
     upstream_model: Optional[str],
     conversation_id: Optional[str],
+    client_session_id: Optional[str],
+    conversation_id_source: Optional[str],
     request_id: str,
     streaming: bool,
     status: str,
@@ -174,6 +182,8 @@ def _record_anthropic_partial(
         model: Model name reported to the client
         upstream_model: Model ID sent to Kiro
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         request_id: Gateway response ID
         streaming: Whether the client requested streaming mode
         status: Outcome ("refused", "error", "client_disconnected")
@@ -206,6 +216,8 @@ def _record_anthropic_partial(
         model=model,
         upstream_model=upstream_model,
         conversation_id=conversation_id,
+        client_session_id=client_session_id,
+        conversation_id_source=conversation_id_source,
         request_id=request_id,
         streaming=streaming,
         status=status,
@@ -298,6 +310,8 @@ async def stream_kiro_to_anthropic(
     request_tools: Optional[list] = None,
     request_system: Optional[Any] = None,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """
@@ -316,6 +330,8 @@ async def stream_kiro_to_anthropic(
         request_tools: Original request tools (for token counting)
         request_system: Original system prompt (for token counting)
         conversation_id: Stable conversation ID for truncation recovery (optional)
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         upstream_model: Model ID actually sent to Kiro (recorded in usage ledger)
     
     Yields:
@@ -728,6 +744,8 @@ async def stream_kiro_to_anthropic(
                         model=model,
                         upstream_model=upstream_model,
                         conversation_id=conversation_id,
+                        client_session_id=client_session_id,
+                        conversation_id_source=conversation_id_source,
                         request_id=message_id,
                         streaming=True,
                         status="refused",
@@ -888,6 +906,8 @@ async def stream_kiro_to_anthropic(
             model=model,
             upstream_model=upstream_model,
             conversation_id=conversation_id,
+            client_session_id=client_session_id,
+            conversation_id_source=conversation_id_source,
             request_id=message_id,
             streaming=True,
             status="completed",
@@ -965,6 +985,8 @@ async def stream_kiro_to_anthropic(
                 model=model,
                 upstream_model=upstream_model,
                 conversation_id=conversation_id,
+                client_session_id=client_session_id,
+                conversation_id_source=conversation_id_source,
                 request_id=message_id,
                 streaming=True,
                 status="client_disconnected",
@@ -991,6 +1013,8 @@ async def stream_kiro_to_anthropic(
                 model=model,
                 upstream_model=upstream_model,
                 conversation_id=conversation_id,
+                client_session_id=client_session_id,
+                conversation_id_source=conversation_id_source,
                 request_id=message_id,
                 streaming=True,
                 status="error",
@@ -1032,6 +1056,8 @@ async def collect_anthropic_response(
     request_tools: Optional[list] = None,
     request_system: Optional[Any] = None,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
 ) -> dict:
     """
@@ -1048,6 +1074,8 @@ async def collect_anthropic_response(
         request_tools: Original request tools (for token counting)
         request_system: Original system prompt (for token counting)
         conversation_id: Stable conversation/session identifier
+        client_session_id: Raw client-provided session ID, if any
+        conversation_id_source: Where conversation_id came from
         upstream_model: Model ID actually sent to Kiro
     
     Returns:
@@ -1083,6 +1111,8 @@ async def collect_anthropic_response(
                 model=model,
                 upstream_model=upstream_model,
                 conversation_id=conversation_id,
+                client_session_id=client_session_id,
+                conversation_id_source=conversation_id_source,
                 request_id=message_id,
                 streaming=False,
                 status="refused",
@@ -1205,6 +1235,8 @@ async def collect_anthropic_response(
         model=model,
         upstream_model=upstream_model,
         conversation_id=conversation_id,
+        client_session_id=client_session_id,
+        conversation_id_source=conversation_id_source,
         request_id=message_id,
         streaming=False,
         status="completed",
@@ -1250,6 +1282,8 @@ async def stream_with_first_token_retry_anthropic(
     request_tools: Optional[list] = None,
     request_system: Optional[Any] = None,
     conversation_id: Optional[str] = None,
+    client_session_id: Optional[str] = None,
+    conversation_id_source: Optional[str] = None,
     upstream_model: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """
@@ -1322,6 +1356,8 @@ async def stream_with_first_token_retry_anthropic(
             request_tools=request_tools,
             request_system=request_system,
             conversation_id=conversation_id,
+            client_session_id=client_session_id,
+            conversation_id_source=conversation_id_source,
             upstream_model=upstream_model,
         ):
             yield chunk

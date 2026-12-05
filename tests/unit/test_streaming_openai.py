@@ -1531,6 +1531,8 @@ class TestStreamingOpenaiMeteringData:
                         mock_http_client, mock_response, "claude-sonnet-4",
                         mock_model_cache, mock_auth_manager,
                         conversation_id="conv-1",
+                        client_session_id="sess-1",
+                        conversation_id_source="header:x-session-id",
                         upstream_model="claude-sonnet-4.6",
                     ):
                         pass
@@ -1538,6 +1540,8 @@ class TestStreamingOpenaiMeteringData:
         assert mock_record.call_count == 1
         kwargs = mock_record.call_args.kwargs
         assert kwargs["conversation_id"] == "conv-1"
+        assert kwargs["client_session_id"] == "sess-1"
+        assert kwargs["conversation_id_source"] == "header:x-session-id"
         assert kwargs["upstream_model"] == "claude-sonnet-4.6"
         assert kwargs["credits_used"] == 0.002
         assert kwargs["credits_unit"] == "credit"
@@ -2147,9 +2151,14 @@ class TestStreamingOpenaiErrorLedger:
                 result = await collect_stream_response(
                     mock_http_client, mock_response, "claude-sonnet-4",
                     mock_model_cache, mock_auth_manager,
+                    conversation_id="conv-nonstream",
+                    client_session_id="sess-nonstream",
+                    conversation_id_source="header:x-session-id",
                 )
 
         records = read_ledger(ledger)
         assert len(records) == 1
         assert records[0]["request_id"] == result["id"]
         assert records[0]["credits"]["used"] == 0.001
+        assert records[0]["client_session_id"] == "sess-nonstream"
+        assert records[0]["conversation_id_source"] == "header:x-session-id"

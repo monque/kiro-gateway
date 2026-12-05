@@ -28,6 +28,7 @@ from kiro.kiro_errors import (
     to_upstream_http_error,
 )
 from kiro.models_anthropic import AnthropicMessagesRequest, AnthropicMessage
+from kiro.utils import derive_conversation_id_from_session
 
 
 # =============================================================================
@@ -3136,3 +3137,120 @@ class TestMessagesAccountSystemUpstreamErrors:
         assert "prompt is too long" in body
         manager.report_success.assert_called_once_with(mock_account.id, "gpt-5.6-sol")
         print("✅ Context overflow on retry delivered in Account System mode")
+
+
+class TestClientSessionIdentity:
+    """Tests for client-provided session IDs in /v1/messages."""
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_header_session_id_is_used_for_upstream_conversation(
+        self, stream, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: Sends x-kiro-session-id and captures the route kwargs.
+        Purpose: A client session ID must replace content fingerprinting for
+                 both streaming and non-streaming Anthropic requests.
+        """
+        captured = {}
+
+        if stream:
+            async def fake_stream(*args, **kwargs):
+                captured.update(kwargs)
+                yield 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+            patcher = patch(
+                'kiro.routes_anthropic.stream_with_first_token_retry_anthropic',
+                fake_stream,
+            )
+        else:
+            async def fake_collect(*args, **kwargs):
+                captured.update(kwargs)
+                return {
+                    "id": "msg_test",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "model": "claude-sonnet-4.5",
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }
+
+            patcher = patch(
+                'kiro.routes_anthropic.collect_anthropic_response',
+                fake_collect,
+            )
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        with patcher, patch(
+            'kiro.http_client.KiroHttpClient.request_with_retry',
+            return_value=mock_response,
+        ):
+            response = test_client.post(
+                "/v1/messages",
+                headers={
+                    "x-api-key": valid_proxy_api_key,
+                    "x-kiro-session-id": "sess-anth-route",
+                },
+                json={
+                    "model": "claude-sonnet-4.5",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "stream": stream,
+                },
+            )
+
+        assert response.status_code == 200
+        assert captured["client_session_id"] == "sess-anth-route"
+        assert captured["conversation_id_source"] == "header:x-kiro-session-id"
+        assert captured["conversation_id"] == derive_conversation_id_from_session(
+            "sess-anth-route"
+        )
+
+    def test_metadata_session_id_is_used_when_header_absent(
+        self, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: Sends metadata.session_id without a session header.
+        Purpose: Anthropic clients that cannot set custom headers still get
+                 stable session grouping.
+        """
+        captured = {}
+
+        async def fake_collect(*args, **kwargs):
+            captured.update(kwargs)
+            return {
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "model": "claude-sonnet-4.5",
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            }
+
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+
+        with patch(
+            'kiro.routes_anthropic.collect_anthropic_response', fake_collect
+        ), patch(
+            'kiro.http_client.KiroHttpClient.request_with_retry',
+            return_value=mock_response,
+        ):
+            response = test_client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-sonnet-4.5",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "metadata": {"session_id": "meta-route"},
+                    "stream": False,
+                },
+            )
+
+        assert response.status_code == 200
+        assert captured["client_session_id"] == "meta-route"
+        assert captured["conversation_id_source"] == "body:session_id"

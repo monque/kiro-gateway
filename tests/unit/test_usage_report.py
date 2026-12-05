@@ -140,6 +140,40 @@ class TestBuildReport:
         assert len(report["groups"]) == 2
         assert [group["key"] for group in report["groups"]] == ["conv-5", "conv-4"]
 
+    def test_groups_by_client_session(self):
+        """
+        What it does: Aggregates records by client-provided session ID.
+        Purpose: Client IDs are the reliable session dimension when present.
+        """
+        first = _record(credits=0.1)
+        first["client_session_id"] = "s1"
+        second = _record(credits=0.2)
+        second["client_session_id"] = "s2"
+        third = _record(credits=0.3)
+        third["client_session_id"] = "s1"
+
+        report = build_report([first, second, third], group_by="client_session")
+
+        totals = {group["key"]: group["credits"] for group in report["groups"]}
+        assert totals["s1"] == pytest.approx(0.4)
+        assert totals["s2"] == pytest.approx(0.2)
+
+    def test_groups_by_conversation_source(self):
+        """
+        What it does: Aggregates records by conversation ID source.
+        Purpose: Makes fingerprint fallbacks visible in cost reports.
+        """
+        first = _record(credits=0.1)
+        first["conversation_id_source"] = "header:x-session-id"
+        second = _record(credits=0.2)
+        second["conversation_id_source"] = "fingerprint"
+
+        report = build_report([first, second], group_by="conversation_source")
+
+        totals = {group["key"]: group["credits"] for group in report["groups"]}
+        assert totals["header:x-session-id"] == pytest.approx(0.1)
+        assert totals["fingerprint"] == pytest.approx(0.2)
+
     def test_handles_records_without_credits(self):
         """
         What it does: Aggregates records missing credits.

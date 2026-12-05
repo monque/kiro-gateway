@@ -60,7 +60,11 @@ from kiro.kiro_errors import (
     parse_kiro_error,
     streaming_error_http_status,
 )
-from kiro.utils import extract_upstream_model, generate_conversation_id
+from kiro.utils import (
+    ConversationIdentity,
+    extract_upstream_model,
+    resolve_conversation_identity,
+)
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
@@ -72,18 +76,24 @@ except ImportError:
     debug_logger = None
 
 
-def _generate_conversation_id(request_data: AnthropicMessagesRequest) -> str:
+def _resolve_conversation_identity(
+    request: Request,
+    request_data: AnthropicMessagesRequest,
+) -> ConversationIdentity:
     """
-    Build a stable conversation ID from the Anthropic request prefix.
+    Resolve the conversation identity for an Anthropic request.
 
-    The system prompt and first messages are included so different agents
-    that happen to start with the same user message do not collide.
+    A client-provided session ID (header or `metadata`) is preferred. When it
+    is absent, the legacy content fingerprint is used; the system prompt is
+    included in that fingerprint so different agents that happen to start with
+    the same user message do not collide.
 
     Args:
+        request: FastAPI request (for headers)
         request_data: Anthropic Messages request
 
     Returns:
-        Stable conversation ID
+        Resolved ConversationIdentity
     """
     messages = [msg.model_dump() for msg in request_data.messages]
     system = request_data.system
@@ -99,7 +109,12 @@ def _generate_conversation_id(request_data: AnthropicMessagesRequest) -> str:
                 sort_keys=True,
             )
         messages.insert(0, {"role": "system", "content": system_text})
-    return generate_conversation_id(messages)
+
+    return resolve_conversation_identity(
+        headers=request.headers,
+        metadata=request_data.metadata,
+        messages=messages,
+    )
 
 
 # --- Security scheme ---
@@ -412,7 +427,10 @@ async def messages(
             model_resolver = account.model_resolver
             
             # Generate a stable conversation ID from the conversation prefix
-            conversation_id = _generate_conversation_id(request_data)
+            conversation = _resolve_conversation_identity(request, request_data)
+            conversation_id = conversation.conversation_id
+            client_session_id = conversation.client_session_id
+            conversation_id_source = conversation.source
             
             # Build payload for Kiro
             # profileArn is required by runtime.kiro.dev for all auth types
@@ -500,6 +518,8 @@ async def messages(
                                     request_tools=tools_for_tokenizer,
                                     request_system=system_for_tokenizer,
                                     conversation_id=conversation_id,
+                                    client_session_id=client_session_id,
+                                    conversation_id_source=conversation_id_source,
                                     upstream_model=upstream_model,
                                 ):
                                     yield chunk
@@ -579,6 +599,8 @@ async def messages(
                                 request_tools=tools_for_tokenizer,
                                 request_system=system_for_tokenizer,
                                 conversation_id=conversation_id,
+                                client_session_id=client_session_id,
+                                conversation_id_source=conversation_id_source,
                                 upstream_model=upstream_model,
                             )
                         except KiroRefusalError as e:
@@ -768,7 +790,10 @@ async def messages(
     # ==============================================================================
     
     # Generate a stable conversation ID from the conversation prefix
-    conversation_id = _generate_conversation_id(request_data)
+    conversation = _resolve_conversation_identity(request, request_data)
+    conversation_id = conversation.conversation_id
+    client_session_id = conversation.client_session_id
+    conversation_id_source = conversation.source
     
     # Build payload for Kiro
     # profileArn is required by runtime.kiro.dev for all auth types
@@ -899,6 +924,8 @@ async def messages(
                         request_tools=tools_for_tokenizer,
                         request_system=system_for_tokenizer,
                         conversation_id=conversation_id,
+                        client_session_id=client_session_id,
+                        conversation_id_source=conversation_id_source,
                         upstream_model=upstream_model,
                     ):
                         yield chunk
@@ -979,6 +1006,8 @@ async def messages(
                     request_tools=tools_for_tokenizer,
                     request_system=system_for_tokenizer,
                     conversation_id=conversation_id,
+                    client_session_id=client_session_id,
+                    conversation_id_source=conversation_id_source,
                     upstream_model=upstream_model,
                 )
             except KiroRefusalError as e:

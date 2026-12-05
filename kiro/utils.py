@@ -27,9 +27,11 @@ and other common utilities.
 import hashlib
 import json
 import uuid
-from typing import TYPE_CHECKING, List, Dict, Any, Optional
+from typing import TYPE_CHECKING, List, Dict, Any, Mapping, NamedTuple, Optional, Tuple
 
 from loguru import logger
+
+from kiro.config import CLIENT_SESSION_HEADERS, CLIENT_SESSION_ID_MAX_LENGTH
 
 if TYPE_CHECKING:
     from kiro.auth import KiroAuthManager
@@ -204,6 +206,204 @@ def generate_conversation_id(messages: List[Dict[str, Any]] = None) -> str:
 
     # Return first 16 chars for readability (still 64 bits of entropy)
     return hash_digest[:16]
+
+
+# Conversation identity sources recorded in the usage ledger.
+CONVERSATION_SOURCE_FINGERPRINT = "fingerprint"
+CONVERSATION_SOURCE_HEADER_PREFIX = "header:"
+CONVERSATION_SOURCE_BODY_PREFIX = "body:"
+
+# Metadata keys checked, in order, inside the request body. Anthropic clients
+# can put a stable identifier into `metadata` instead of sending a header.
+_CLIENT_SESSION_METADATA_KEYS: Tuple[str, ...] = (
+    "session_id",
+    "sessionId",
+    "conversation_id",
+    "conversationId",
+    "client_session_id",
+    "clientSessionId",
+)
+
+
+class ConversationIdentity(NamedTuple):
+    """
+    Resolved conversation identity for one request.
+
+    Attributes:
+        conversation_id: Value sent to Kiro as `conversationState.conversationId`
+            (always a 16-char hex string)
+        client_session_id: Raw client-provided session ID, or None when the
+            gateway fell back to content fingerprinting
+        source: Where the identity came from. Either "fingerprint" or
+            "header:<name>" / "body:<key>"
+    """
+
+    conversation_id: str
+    client_session_id: Optional[str]
+    source: str
+
+
+def normalize_client_session_id(value: Any) -> Optional[str]:
+    """
+    Validate and normalize a client-provided session ID.
+
+    The raw value is trimmed, must be non-empty, must not contain control
+    characters (which would allow log/JSONL injection), and must not exceed
+    CLIENT_SESSION_ID_MAX_LENGTH. Invalid values are ignored so a malformed
+    header cannot break request serving or bloat the ledger.
+
+    Args:
+        value: Raw header or metadata value
+
+    Returns:
+        Normalized session ID, or None when the value is unusable
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return None
+
+    candidate = value.strip()
+    if not candidate:
+        return None
+    if len(candidate) > CLIENT_SESSION_ID_MAX_LENGTH:
+        logger.debug(
+            f"Ignoring client session ID longer than "
+            f"{CLIENT_SESSION_ID_MAX_LENGTH} characters"
+        )
+        return None
+    if any(ord(char) < 32 or ord(char) == 127 for char in candidate):
+        logger.debug("Ignoring client session ID containing control characters")
+        return None
+    return candidate
+
+
+def _lookup_header(headers: Optional[Mapping[str, str]], name: str) -> Optional[str]:
+    """
+    Read a header value with case-insensitive fallback.
+
+    Starlette's Headers object is already case-insensitive, but routes may be
+    exercised with plain dicts in tests. This helper supports both.
+
+    Args:
+        headers: Request headers (Starlette Headers or a plain mapping)
+        name: Lowercase header name
+
+    Returns:
+        Header value, or None when absent
+    """
+    if headers is None:
+        return None
+
+    try:
+        value = headers.get(name)  # type: ignore[union-attr]
+    except (AttributeError, TypeError):
+        value = None
+    if value is not None:
+        return value
+
+    items = getattr(headers, "items", None)
+    if callable(items):
+        lowered = name.lower()
+        for key, candidate in items():
+            if str(key).lower() == lowered:
+                return candidate
+    return None
+
+
+def extract_client_session_id(
+    headers: Optional[Mapping[str, str]] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Extract a client-provided session ID from headers or body metadata.
+
+    Headers are checked in CLIENT_SESSION_HEADERS order first, then the
+    body metadata keys. Header values are preferred because they are explicit
+    and cannot be confused with unrelated metadata.
+
+    Args:
+        headers: Request headers
+        metadata: Optional request metadata mapping (Anthropic `metadata`)
+
+    Returns:
+        Tuple of (session ID, source). Source is "header:<name>" or
+        "body:<key>"; both values are None when no usable ID was found.
+
+    Examples:
+        >>> extract_client_session_id({"x-session-id": "abc"})
+        ('abc', 'header:x-session-id')
+    """
+    for header_name in CLIENT_SESSION_HEADERS:
+        session_id = normalize_client_session_id(
+            _lookup_header(headers, header_name)
+        )
+        if session_id:
+            return session_id, f"{CONVERSATION_SOURCE_HEADER_PREFIX}{header_name}"
+
+    if metadata:
+        for key in _CLIENT_SESSION_METADATA_KEYS:
+            session_id = normalize_client_session_id(metadata.get(key))
+            if session_id:
+                return session_id, f"{CONVERSATION_SOURCE_BODY_PREFIX}{key}"
+
+    return None, None
+
+
+def derive_conversation_id_from_session(client_session_id: str) -> str:
+    """
+    Derive a stable upstream conversation ID from a client session ID.
+
+    Kiro receives a `conversationId` string; the gateway keeps the 16-char hex
+    format used by the legacy fingerprint so upstream behavior does not change.
+    Hashing also keeps client identifiers out of upstream requests.
+
+    Args:
+        client_session_id: Validated client session ID
+
+    Returns:
+        16-char hex conversation ID
+    """
+    digest = hashlib.sha256(
+        f"kiro-gateway:client-session:{client_session_id}".encode("utf-8")
+    ).hexdigest()
+    return digest[:16]
+
+
+def resolve_conversation_identity(
+    headers: Optional[Mapping[str, str]] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+    messages: Optional[List[Dict[str, Any]]] = None,
+) -> ConversationIdentity:
+    """
+    Resolve the conversation identity for a request.
+
+    Prefers a stable client-provided session ID (header or metadata) and falls
+    back to the legacy content fingerprint. Using the client ID removes the
+    dependency on system-prompt and first-message stability, which is what
+    causes one logical session to be split into several upstream conversations.
+
+    Args:
+        headers: Request headers
+        metadata: Optional request metadata mapping
+        messages: Request messages used by the fingerprint fallback
+
+    Returns:
+        Resolved ConversationIdentity
+    """
+    client_session_id, source = extract_client_session_id(headers, metadata)
+    if client_session_id:
+        return ConversationIdentity(
+            conversation_id=derive_conversation_id_from_session(client_session_id),
+            client_session_id=client_session_id,
+            source=source or CONVERSATION_SOURCE_FINGERPRINT,
+        )
+
+    return ConversationIdentity(
+        conversation_id=generate_conversation_id(messages),
+        client_session_id=None,
+        source=CONVERSATION_SOURCE_FINGERPRINT,
+    )
 
 
 def generate_tool_call_id() -> str:

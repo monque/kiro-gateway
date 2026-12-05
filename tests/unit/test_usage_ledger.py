@@ -152,6 +152,80 @@ class TestBuildRecord:
         assert json.loads(line) == record
 
 
+class TestClientSessionFields:
+    """Tests for client session attribution in ledger records."""
+
+    def test_build_record_includes_client_session_fields(self):
+        """
+        What it does: Builds a record with a client session ID and source.
+        Purpose: Future analysis must be able to separate real client sessions
+                 from content-fingerprint groups.
+        """
+        record = _build_record(
+            api=API_OPENAI,
+            streaming=True,
+            model="claude-sonnet-4.5",
+            account="acct",
+            input_tokens=100,
+            output_tokens=10,
+            input_token_source=SOURCE_SUBTRACTION,
+            stop_reason="stop",
+            conversation_id="abc123",
+            client_session_id="session-42",
+            conversation_id_source="header:x-session-id",
+        )
+
+        assert record["conversation_id"] == "abc123"
+        assert record["client_session_id"] == "session-42"
+        assert record["conversation_id_source"] == "header:x-session-id"
+
+    def test_build_record_omits_client_session_fields_when_absent(self):
+        """
+        What it does: Builds a record without client session data.
+        Purpose: Fingerprint-only records must not get empty fields.
+        """
+        record = _build_record(
+            api=API_ANTHROPIC,
+            streaming=False,
+            model="claude-sonnet-4.5",
+            account="acct",
+            input_tokens=100,
+            output_tokens=10,
+            input_token_source=SOURCE_TIKTOKEN,
+            stop_reason="end_turn",
+            conversation_id="abc123",
+            conversation_id_source="fingerprint",
+        )
+
+        assert "client_session_id" not in record
+        assert record["conversation_id_source"] == "fingerprint"
+
+    def test_record_usage_persists_client_session_fields(
+        self, enabled_config, ledger_file
+    ):
+        """
+        What it does: Writes a record and reads it back.
+        Purpose: The fields must survive JSONL serialization.
+        """
+        record_usage(
+            api=API_OPENAI,
+            streaming=True,
+            model="claude-sonnet-4.5",
+            account="acct",
+            input_tokens=100,
+            output_tokens=10,
+            input_token_source=SOURCE_SUBTRACTION,
+            stop_reason="stop",
+            conversation_id="abc123",
+            client_session_id="session-42",
+            conversation_id_source="body:session_id",
+        )
+
+        record = read_ledger(ledger_file)[0]
+        assert record["client_session_id"] == "session-42"
+        assert record["conversation_id_source"] == "body:session_id"
+
+
 class TestRecordUsageSuccess:
     """Tests for successful record_usage calls."""
 
